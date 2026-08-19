@@ -9,6 +9,8 @@ public GGUF
 include("splitaxis.jl")
 public splitaxis
 
+include("sizes.jl")
+
 include("kernels/kernels.jl")
 
 include("llm/llm.jl")

@@ -277,7 +277,7 @@ function serve(args::AbstractVector{<:AbstractString})
 
     # Warm before listening: the first generation ever pays the cuTile
     # prefill-kernel compiles (one per shape/divisibility class), the
-    # cuBLASLt plan sieve, eager warmup decode steps, and graph capture
+    # cuDNN matmul plan compiles, eager warmup decode steps, and graph capture
     # — ~25 s that has nothing to do with any real prompt. Spend it at
     # boot on synthetic prompts covering the shape classes (odd, /2, /4,
     # /8, /16 — full and suffix prefill both), so the first request pays

@@ -1,5 +1,5 @@
 # qwen35.jl — the model is a file. Weights are nouns (the checkpoint's own
-# tree, packed once at load), forwards are verbs (kernels + Vall).
+# tree, packed once at load), forwards are verbs (kernels + matmuls).
 # Decode temporaries live in a model-owned Arena: step! opens a step frame
 # (residual x/xn/h), each layer a nested frame (everything else), so all
 # layers share one region and every step replays the same addresses — which
@@ -26,8 +26,18 @@
 #   mtp_* weights (multi-token prediction) sit in the tree, unread.
 
 using CUDACore: CUDACore, cu, CuArray, CuMatrix, CuVector
-using Vall: linear!, linear
-import cuBLASLt    # loading it is the opt-in: Vall's :lt provider activates
+using Stiletto: Stiletto
+
+# linear: `y = Wᵀx` with W stored (in, out) — K-major, the checkpoint's own
+# orientation (and the one narrow types want). A cuDNN matmul through
+# Stiletto's jit: compiled once per shape signature, then a cached plan
+# replay into the caller's buffers.
+_linear!(y, Wᵀ, x) = (Stiletto.mul!(y, Wᵀ, x); nothing)
+function linear!(y, x, W)
+    Stiletto.jit(_linear!, y, PermutedDimsArray(W, (2, 1)), x)
+    return y
+end
+linear(x, W) = linear!(similar(x, size(W, 2), size(x, 2)), x, W)
 
 softplus(x) = log1p(exp(x))
 
@@ -201,7 +211,7 @@ function decode!(h, l::AttnLayer, m::Qwen35, gen, xn)
     # most one wrapper over a CuArray (cuTile's device_pointer limit), so:
     # reshape the whole buffer (still a CuArray), then single strided views.
     qkv = alloc(BFloat16, Dh * (2Hq + 2Hkv), B)
-    linear!((; y = qkv), xn, l.Wqkv)
+    linear!(qkv, xn, l.Wqkv)
     qkv3 = reshape(qkv, (Dh, 2Hq + 2Hkv, B))
     qg, k, v = splitaxis(qkv3, (2Hq, Hkv, Hkv); dims = 2)
     q      = view(qkv3, :, 1:2:2Hq, :)     # [q|gate] interleaves per head:
@@ -213,7 +223,7 @@ function decode!(h, l::AttnLayer, m::Qwen35, gen, xn)
         m.rope.cos, m.rope.sin; positions = gen.positions, eps, offset = 1f0)
     (; O) = decode_attention(q, l.K_cache, l.V_cache; lengths = gen.positions)
     O .*= sigmoid.(q_gate)
-    linear!((; y = h), reshape(O, :, B), l.Wo)
+    linear!(h, reshape(O, :, B), l.Wo)
     return
 end
 
@@ -222,8 +232,8 @@ function decode!(h, l::DeltaNetLayer, m::Qwen35, gen, xn)
     n = 2DkL * HkL + DvL * HvL
     qz = alloc(BFloat16, n + DvL * HvL, B)
     ab = alloc(BFloat16, 2HvL, B)
-    linear!((; y = qz), xn, l.Wqz)
-    linear!((; y = ab), xn, l.Wab)
+    linear!(qz, xn, l.Wqz)
+    linear!(ab, xn, l.Wab)
     qz3 = reshape(qz, (DkL, 2HkL + 2HvL, B))
     conv_in = view(qz, 1:n, :)                       # the q|k|v slots, flat
     _, _, _, z = splitaxis(qz3, (HkL, HkL, HvL, HvL); dims = 2)
@@ -237,7 +247,7 @@ function decode!(h, l::DeltaNetLayer, m::Qwen35, gen, xn)
     (; O) = fused_deltanet_decode(q, k, v, alpha, beta, z,
         l.A_log, l.dt_bias, l.gnorm_w, l.S;
         eps, output_override = (; S′ = l.S))                     # S′ = S: in place
-    linear!((; y = h), reshape(O, :, B), l.Wout)
+    linear!(h, reshape(O, :, B), l.Wout)
     return
 end
 
@@ -245,11 +255,11 @@ function mlp!(h, mlp, cfg, xn)
     (; inter) = cfg
     N = size(xn, 2)                        # B tokens at decode, T·B for a block
     gu = alloc(BFloat16, 2inter, N)
-    linear!((; y = gu), xn, mlp.Wgu)
+    linear!(gu, xn, mlp.Wgu)
     gate, up = splitaxis(gu, 2)
     mid = alloc(BFloat16, inter, N)
     mid .= silu.(gate) .* up
-    linear!((; y = h), mid, mlp.Wd)
+    linear!(h, mid, mlp.Wd)
     return
 end
 
@@ -348,7 +358,7 @@ function verify!(h, l::AttnLayer, m::Qwen35, gen, xn, posN, klen, kept)
     T = gen.T
     N = T * B
     qkv = alloc(BFloat16, Dh * (2Hq + 2Hkv), N)
-    linear!((; y = qkv), xn, l.Wqkv)
+    linear!(qkv, xn, l.Wqkv)
     qkv3 = reshape(qkv, (Dh, 2Hq + 2Hkv, N))
     _, k, v = splitaxis(qkv3, (2Hq, Hkv, Hkv); dims = 2)
     q = view(qkv3, :, 1:2:2Hq, :)
@@ -367,7 +377,7 @@ function verify!(h, l::AttnLayer, m::Qwen35, gen, xn, posN, klen, kept)
     Og = alloc(BFloat16, Dh, Hq, T, B)
     Og .= PermutedDimsArray(O, (1, 3, 2, 4)) .*
           sigmoid.(view(qkv4, :, 2:2:2Hq, :, :))
-    linear!((; y = h), reshape(Og, :, N), l.Wo)
+    linear!(h, reshape(Og, :, N), l.Wo)
     return
 end
 
@@ -397,8 +407,8 @@ function verify!(h, l::DeltaNetLayer, m::Qwen35, gen, xn, posN, klen, kept)
     T = gen.T
     N = T * B
     (; qz, ab, Y) = kept
-    linear!((; y = qz), xn, l.Wqz)
-    linear!((; y = ab), xn, l.Wab)
+    linear!(qz, xn, l.Wqz)
+    linear!(ab, xn, l.Wab)
     (; conv_in, z, alpha, beta, q, k, v) = deltanet_block_views(l, m, qz, ab, Y)
 
     causal_conv1d_sequence!((; Y), conv_in, l.conv_w, l.conv_b;
@@ -408,7 +418,7 @@ function verify!(h, l::DeltaNetLayer, m::Qwen35, gen, xn, posN, klen, kept)
     fused_deltanet_sequence!((; O, S′), q, k, v, alpha, beta, z,
         l.A_log, l.dt_bias, l.gnorm_w, l.S; T, eps)
     push!(m.kept, (; l, qz, ab, Y))
-    linear!((; y = h), reshape(O, :, N), l.Wout)
+    linear!(h, reshape(O, :, N), l.Wout)
     return
 end
 
@@ -449,7 +459,7 @@ function forward(l::AttnLayer, m::Qwen35, xn, T, B; offset::Int = 0)
     cos_t = @view m.rope.cos[:, offset+1:offset+T]
     sin_t = @view m.rope.sin[:, offset+1:offset+T]
     (; eps, Dh, Hq, Hkv, rot_half) = m.cfg
-    qkv = linear(Similar(xn), xn, l.Wqkv).y
+    qkv = linear(xn, l.Wqkv)
     Nq = 2Dh * Hq
     qg = reshape(view(qkv, 1:Nq, :), (Dh, 2, Hq, T, B))
     q  = qg[:, 1, :, :, :]                       # (Dh, Hq, T, B)
@@ -469,14 +479,13 @@ function forward(l::AttnLayer, m::Qwen35, xn, T, B; offset::Int = 0)
         view(l.K_cache, :, 1:offset+T, :, :), view(l.V_cache, :, 1:offset+T, :, :);
         causal = true)
     o .*= sigmoid.(tsecond(Float32.(g)))
-    return linear(Similar(xn),
-                  reshape(permutedims(o, (1, 3, 2, 4)), (Dh * Hq, T * B)), l.Wo).y
+    return linear(reshape(permutedims(o, (1, 3, 2, 4)), (Dh * Hq, T * B)), l.Wo)
 end
 
 function forward(l::DeltaNetLayer, m::Qwen35, xn, T, B; offset::Int = 0)
     (; eps, DkL, DvL, HkL, HvL) = m.cfg
-    qz = linear(Similar(xn), xn, l.Wqz).y
-    ab = linear(Similar(xn), xn, l.Wab).y
+    qz = linear(xn, l.Wqz)
+    ab = linear(xn, l.Wab)
     n = 2DkL * HkL + DvL * HvL
     X = reshape(qz[1:n, :], (n, T, B))
     # A suffix's conv window crosses into the prefix: the ring buffer holds
@@ -508,8 +517,7 @@ function forward(l::DeltaNetLayer, m::Qwen35, xn, T, B; offset::Int = 0)
     rstd = 1f0 ./ .√(sum(abs2, o; dims=1) ./ DvL .+ eps)
     o .*= rstd .* reshape(Float32.(l.gnorm_w), (DvL, 1, 1, 1)) .*
           silu.(tsecond(Float32.(z)))
-    return linear(Similar(xn),
-        BFloat16.(reshape(permutedims(o, (1, 3, 2, 4)), (DvL * HvL, T * B))), l.Wout).y
+    return linear(BFloat16.(reshape(permutedims(o, (1, 3, 2, 4)), (DvL * HvL, T * B))), l.Wout)
 end
 
 function prefill!(m::Qwen35, gen, ids; offset::Int = 0)
@@ -527,9 +535,9 @@ function prefill!(m::Qwen35, gen, ids; offset::Int = 0)
         h = forward(l, m, xn, T, B; offset)
         fused_add_rms_norm!((; Y = xn, X′ = x), x, h, l.norm2; eps, offset = 1f0)
 
-        gu = linear(Similar(xn), xn, l.mlp.Wgu).y
+        gu = linear(xn, l.mlp.Wgu)
         mid = silu.(view(gu, 1:m.cfg.inter, :)) .* view(gu, m.cfg.inter+1:2m.cfg.inter, :)
-        h = linear(Similar(x), mid, l.mlp.Wd).y
+        h = linear(mid, l.mlp.Wd)
         next_w = i == length(m.layers) ? m.norm_w : m.layers[i+1].norm1
         fused_add_rms_norm!((; Y = xn, X′ = x), x, h, next_w; eps, offset = 1f0)
     end
