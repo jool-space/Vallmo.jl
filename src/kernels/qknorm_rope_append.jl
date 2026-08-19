@@ -16,11 +16,16 @@
 #
 # Layout (column-major):
 #   Q (Dq, Hq, B)                  — mutated in place
-#   K_raw (Dk, Hk, B), V_raw (Dv, Hk, B) — this step's projections, dead after
+#   K_raw (Dk, Hk, N), V_raw (Dv, Hk, N) — this step's projections, dead after
 #   K_cache (Dk, Ctx, Hk, B), V_cache (Dv, Ctx, Hk, B) — mutated
 #   QW (Dq,), KW (Dk,)             — qk-norm weights, (1 + w) scaling via Offset
 #   Cos, Sin (HALF_ROT, Ctx)       — full tables; HALF_ROT = rotary_dim ÷ 2
-#   positions (B,) Int32           — 1-based; rope column = cache column
+#   positions (N,) Int32           — 1-based; rope column = cache column
+#
+# N is the token count: B for decode, T·B for a block (tokens of one sequence
+# contiguous, token n belongs to sequence cld(n, T)). Q rides as (Dq, Hq, N)
+# with positions (N,) and never needs T; the cache write does, so
+# `knorm_rope_append!` takes `T` (default 1).
 
 function qnorm_rope_fwd(
     Q::TileArray3,
@@ -65,6 +70,7 @@ function knorm_rope_append_fwd(
     Positions::TileVector{Int32},
     K_cache::TileArray4,
     V_cache::TileArray4,
+    T::Int32,
     Dk::Int,
     Dv::Int,
     HALF_ROT::Int,
@@ -72,10 +78,11 @@ function knorm_rope_append_fwd(
     Offset::Float32,
 )
     padding_mode = ct.PaddingMode.Zero
-    hₖ, b = ct.bid(1), ct.bid(2)
-    p = Positions[b]
+    hₖ, n = ct.bid(1), ct.bid(2)
+    b = (n - 1i32) ÷ T + 1i32          # the token's sequence
+    p = Positions[n]
 
-    k = ct.load(K_raw, (1, hₖ, b), (Dk,); padding_mode) → Float32
+    k = ct.load(K_raw, (1, hₖ, n), (Dk,); padding_mode) → Float32
     kw = ct.load(KW, (1,), (Dk,); padding_mode) → Float32
     k = k ./ √(sum(k .^ 2) / Dk + eps) .* (kw .+ Offset)
 
@@ -91,7 +98,7 @@ function knorm_rope_append_fwd(
 
     ct.store(K_cache, (1, p, hₖ, b), k_rot → eltype(K_cache))
 
-    v = ct.load(V_raw, (1, hₖ, b), (Dv,); padding_mode)
+    v = ct.load(V_raw, (1, hₖ, n), (Dv,); padding_mode)
     ct.store(V_cache, (1, p, hₖ, b), v → eltype(V_cache))
 
     return
@@ -99,15 +106,15 @@ end
 
 function qnorm_rope!(Q, QW, Cos, Sin; positions, eps, offset)
     @sizes begin
-        Q         => (D, Hq, B)
+        Q         => (D, Hq, N)
         QW        => (D,)
         Cos       => (HALF_ROT, Ctx)
         Sin       => (HALF_ROT, Ctx)
-        positions => (B,)
+        positions => (N,)
     end
     @assert ispow2(D)   # tile shape and norm divisor share D
 
-    @cutile(blocks=(Hq, B),
+    @cutile(blocks=(Hq, N),
         qnorm_rope_fwd(
             Q, QW, Cos, Sin, positions,
             Constant(D), Constant(HALF_ROT),
@@ -117,23 +124,25 @@ function qnorm_rope!(Q, QW, Cos, Sin; positions, eps, offset)
 end
 
 function knorm_rope_append!(K_cache, V_cache, K_raw, V_raw, KW, Cos, Sin;
-    positions, eps, offset
+    positions, eps, offset, T::Int = 1
 )
     @sizes begin
         K_cache   => (Dk, Ctx, Hk, B)
         V_cache   => (Dv, Ctx, Hk, B)
-        K_raw     => (Dk, Hk, B)
-        V_raw     => (Dv, Hk, B)
+        K_raw     => (Dk, Hk, N)
+        V_raw     => (Dv, Hk, N)
         KW        => (Dk,)
         Cos       => (HALF_ROT, Ctx)
         Sin       => (HALF_ROT, Ctx)
-        positions => (B,)
+        positions => (N,)
     end
     @assert ispow2(Dk) && ispow2(Dv)
+    N == T * B || throw(DimensionMismatch(
+        "$N tokens are not $T per sequence over $B sequences"))
 
-    @cutile(blocks=(Hk, B),
+    @cutile(blocks=(Hk, N),
         knorm_rope_append_fwd(
-            K_raw, V_raw, KW, Cos, Sin, positions, K_cache, V_cache,
+            K_raw, V_raw, KW, Cos, Sin, positions, K_cache, V_cache, Int32(T),
             Constant(Dk), Constant(Dv), Constant(HALF_ROT),
             Constant(Float32(eps)), Constant(Float32(offset)),
         )

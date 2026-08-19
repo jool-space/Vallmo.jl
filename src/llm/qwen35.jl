@@ -55,6 +55,7 @@ struct Qwen35{CFG,E,H,NW,R,L,SP}
     space  :: SP        # Arena for decode temporaries; watermark(m.space)
                         #   measures the true per-step byte requirement
     eos    :: Int32     # 1-based
+    kept   :: Vector{Any}   # verify! → commit! hand-off (see the block verify)
 end
 
 # ── load ─────────────────────────────────────────────────────────────────────
@@ -76,8 +77,15 @@ function open_checkpoint(path::AbstractString)
            SafeTensors(checkpoint_shards(path))
 end
 
-function qwen35(dir::AbstractString; Ctx::Int, B::Int, arena_bytes::Int = 64 << 20)
+function qwen35(dir::AbstractString; kws...)
     cj, st = open_checkpoint(dir)
+    return qwen35(cj, st; kws...)
+end
+
+# The config dict + tensor dict form — what `open_checkpoint` yields, and
+# what a synthetic checkpoint (tests) builds directly.
+function qwen35(cj::AbstractDict, st::AbstractDict; Ctx::Int, B::Int,
+                arena_bytes::Int = 64 << 20)
     tc = cj["text_config"]
     tied = something(get(cj, "tie_word_embeddings", nothing),
                      get(tc, "tie_word_embeddings", nothing), false)
@@ -110,7 +118,7 @@ function qwen35(dir::AbstractString; Ctx::Int, B::Int, arena_bytes::Int = 64 << 
 
         return Qwen35(cfg, E, head, cu(w.norm.weight), rope_tables(cfg), layers,
                       Arena(CuVector{UInt8}(undef, arena_bytes)),
-                      Int32(tc["eos_token_id"] + 1))
+                      Int32(tc["eos_token_id"] + 1), Any[])
     end
 end
 
@@ -234,11 +242,12 @@ function decode!(h, l::DeltaNetLayer, m::Qwen35, gen, xn)
 end
 
 function mlp!(h, mlp, cfg, xn)
-    (; inter, B) = cfg
-    gu = alloc(BFloat16, 2inter, B)
+    (; inter) = cfg
+    N = size(xn, 2)                        # B tokens at decode, T·B for a block
+    gu = alloc(BFloat16, 2inter, N)
     linear!((; y = gu), xn, mlp.Wgu)
     gate, up = splitaxis(gu, 2)
-    mid = alloc(BFloat16, inter, B)
+    mid = alloc(BFloat16, inter, N)
     mid .= silu.(gate) .* up
     linear!((; y = h), mid, mlp.Wd)
     return
@@ -269,6 +278,151 @@ function step!(m::Qwen35, gen)
 
         lm_head_argmax!((; Result = gen.result), xn, m.head)   # scratch: step frame
     end
+    return
+end
+
+# ── the block verify (speculative decoding's capture target) ─────────────────
+#
+# `verify!(m, gen)` runs the block `gen.block` (T, B) — per sequence
+# [last token | T−1 drafts], token t at column positions[b] + t − 1 — and
+# writes the prediction at every position to `gen.preds` (T, B). Same
+# discipline as step!: device-driven, arena-carved, fixed shapes; the GEMMs
+# see N = T·B columns, which is the point. The engine decides acceptance
+# (`accept!` → gen.lengths, positions, result) and then `commit!(m, gen)`
+# advances the recurrent states to the accepted prefix.
+#
+# What verify! leaves where: attention K/V are written for all T tokens —
+# no commit needed, next round overwrites from the new positions and
+# attention reads only up to them. DeltaNet S and the conv ring are READ,
+# never written (the block recurrence runs into frame scratch); commit!
+# replays the recurrence over the accepted prefix in place and re-seeds the
+# ring at the accepted length — a second small pass over state-sized data,
+# instead of materializing T states per layer. The replay's inputs (the
+# conv input/z buffer, α|β, the conv output) are carved from the frame the
+# engine opens around the round and kept in `m.kept`:
+#
+#     scratchspace(space(m)) do
+#         draft!(gen); verify!(m, gen); accept!(gen); commit!(m, gen)
+#     end
+#
+# Arena discipline: they are carved BEFORE each layer's frame opens — the
+# arena is a bump allocator, so anything carved while a nested frame is
+# open sits above its mark and is retracted with it.
+
+space(m::Qwen35) = m.space
+
+function verify!(m::Qwen35, gen)
+    (; D, B, eps) = m.cfg
+    T = gen.T
+    N = T * B
+    empty!(m.kept)
+
+    x  = alloc(BFloat16, D, N)
+    xn = alloc(BFloat16, D, N)
+    h  = alloc(BFloat16, D, N)
+    x .= uview(m.E, :, vec(gen.block))     # column n = token (t, b), n = (b−1)T + t
+    posN = alloc(Int32, N)                 # per-token clock: positions[b] + t − 1
+    reshape(posN, T, B) .= Int32.(0:T-1) .+ transpose(gen.positions)
+    klen = alloc(Int32, B)                 # keys visible to the block's last token
+    klen .= gen.positions .+ Int32(T - 1)
+
+    rms_norm!((; Y = xn), x, first(m.layers).norm1; eps, offset = 1f0)
+    for (i, l) in enumerate(m.layers)
+        kept = keep(l, m, N)               # round-lived, carved below the layer's mark
+        scratchspace() do
+            verify!(h, l, m, gen, xn, posN, klen, kept)
+            fused_add_rms_norm!((; Y = xn, X′ = x), x, h, l.norm2; eps, offset = 1f0)
+            mlp!(h, l.mlp, m.cfg, xn)
+        end
+        next_w = i == length(m.layers) ? m.norm_w : m.layers[i+1].norm1
+        fused_add_rms_norm!((; Y = xn, X′ = x), x, h, next_w; eps, offset = 1f0)
+    end
+    lm_head_argmax!((; Result = vec(gen.preds)), xn, m.head)
+    return
+end
+
+keep(::AttnLayer, m::Qwen35, N) = nothing
+
+function verify!(h, l::AttnLayer, m::Qwen35, gen, xn, posN, klen, kept)
+    (; eps, Dh, Hq, Hkv, B) = m.cfg
+    T = gen.T
+    N = T * B
+    qkv = alloc(BFloat16, Dh * (2Hq + 2Hkv), N)
+    linear!((; y = qkv), xn, l.Wqkv)
+    qkv3 = reshape(qkv, (Dh, 2Hq + 2Hkv, N))
+    _, k, v = splitaxis(qkv3, (2Hq, Hkv, Hkv); dims = 2)
+    q = view(qkv3, :, 1:2:2Hq, :)
+    qnorm_rope!(q, l.qw, m.rope.cos, m.rope.sin; positions = posN, eps, offset = 1f0)
+    knorm_rope_append!(l.K_cache, l.V_cache, k, v, l.kw,
+        m.rope.cos, m.rope.sin; positions = posN, eps, offset = 1f0, T)
+
+    # attention takes queries time-second, (Dh, T, Hq, B); the projection is
+    # head-second — a small permute copy each way, the gate folded into the
+    # way back
+    qkv4 = reshape(qkv, (Dh, 2Hq + 2Hkv, T, B))
+    qT = alloc(BFloat16, Dh, T, Hq, B)
+    qT .= PermutedDimsArray(view(qkv4, :, 1:2:2Hq, :, :), (1, 3, 2, 4))
+    O = alloc(BFloat16, Dh, T, Hq, B)
+    attention!((; O), qT, l.K_cache, l.V_cache; causal = true, k_lengths = klen)
+    Og = alloc(BFloat16, Dh, Hq, T, B)
+    Og .= PermutedDimsArray(O, (1, 3, 2, 4)) .*
+          sigmoid.(view(qkv4, :, 2:2:2Hq, :, :))
+    linear!((; y = h), reshape(Og, :, N), l.Wo)
+    return
+end
+
+# the views commit! rebuilds from the kept buffers
+function deltanet_block_views(l::DeltaNetLayer, m::Qwen35, qz, ab, Y)
+    (; DkL, DvL, HkL, HvL) = m.cfg
+    n = 2DkL * HkL + DvL * HvL
+    N = size(qz, 2)
+    conv_in = view(qz, 1:n, :)
+    _, _, _, z = splitaxis(reshape(qz, (DkL, 2HkL + 2HvL, N)), (HkL, HkL, HvL, HvL); dims = 2)
+    alpha, beta = splitaxis(ab, 2)
+    q, k, v = splitaxis(reshape(Y, (DkL, 2HkL + HvL, N)), (HkL, HkL, HvL); dims = 2)
+    return (; conv_in, z, alpha, beta, q, k, v)
+end
+
+# the commit replay's inputs: the conv input/z buffer, α|β, the conv output
+function keep(::DeltaNetLayer, m::Qwen35, N)
+    (; DkL, DvL, HkL, HvL) = m.cfg
+    n = 2DkL * HkL + DvL * HvL
+    return (; qz = alloc(BFloat16, n + DvL * HvL, N),
+              ab = alloc(BFloat16, 2HvL, N),
+              Y  = alloc(BFloat16, n, N))
+end
+
+function verify!(h, l::DeltaNetLayer, m::Qwen35, gen, xn, posN, klen, kept)
+    (; eps, DkL, DvL, HkL, HvL, B) = m.cfg
+    T = gen.T
+    N = T * B
+    (; qz, ab, Y) = kept
+    linear!((; y = qz), xn, l.Wqz)
+    linear!((; y = ab), xn, l.Wab)
+    (; conv_in, z, alpha, beta, q, k, v) = deltanet_block_views(l, m, qz, ab, Y)
+
+    causal_conv1d_sequence!((; Y), conv_in, l.conv_w, l.conv_b;
+        σ = silu, S = l.conv_state, T)                  # ring read, not written
+    O = alloc(BFloat16, DvL, HvL, N)
+    S′ = alloc(Float32, DkL, DvL, HvL, B)                # scratch state
+    fused_deltanet_sequence!((; O, S′), q, k, v, alpha, beta, z,
+        l.A_log, l.dt_bias, l.gnorm_w, l.S; T, eps)
+    push!(m.kept, (; l, qz, ab, Y))
+    linear!((; y = h), reshape(O, :, N), l.Wout)
+    return
+end
+
+function commit!(m::Qwen35, gen)
+    (; eps) = m.cfg
+    T = gen.T
+    for (; l, qz, ab, Y) in m.kept
+        (; conv_in, z, alpha, beta, q, k, v) = deltanet_block_views(l, m, qz, ab, Y)
+        fused_deltanet_sequence!((; O = nothing, S′ = l.S), q, k, v, alpha, beta, z,
+            l.A_log, l.dt_bias, l.gnorm_w, l.S; T, lengths = gen.lengths, eps)
+        causal_conv1d_commit!((; S′ = l.conv_state), conv_in, l.conv_state;
+            lengths = gen.lengths, T)
+    end
+    empty!(m.kept)
     return
 end
 
@@ -325,23 +479,13 @@ function forward(l::DeltaNetLayer, m::Qwen35, xn, T, B; offset::Int = 0)
     ab = linear(Similar(xn), xn, l.Wab).y
     n = 2DkL * HkL + DvL * HvL
     X = reshape(qz[1:n, :], (n, T, B))
-    if offset == 0
-        conv = similar(xn, n, T, B)
-        causal_conv1d_sequence!((; Y = conv), X,
-            l.conv_w, l.conv_b; σ = silu, S′ = l.conv_state)
-    else
-        # The conv window crosses the suffix boundary; the ring buffer's
-        # columns 2:K hold the last K−1 raw prefix inputs (zeros where the
-        # prefix was shorter — the kernel's own left padding), so prepend
-        # them, convolve, and drop the K−1 warm-up outputs. The S′ seed
-        # from the extended tail is the correct new state.
-        Km1 = size(l.conv_state, 2) - 1
-        Xext = cat(l.conv_state[:, 2:end, :], X; dims = 2)
-        Yext = similar(xn, n, T + Km1, B)
-        causal_conv1d_sequence!((; Y = Yext), Xext,
-            l.conv_w, l.conv_b; σ = silu, S′ = l.conv_state)
-        conv = Yext[:, Km1+1:end, :]
-    end
+    # A suffix's conv window crosses into the prefix: the ring buffer holds
+    # the last K raw prefix inputs, and the kernel reads its left context
+    # from there (zeros past a shorter prefix — its own left padding). The
+    # S′ seed is the new state either way.
+    conv = similar(xn, n, T, B)
+    causal_conv1d_sequence!((; Y = conv), X, l.conv_w, l.conv_b; σ = silu,
+        S = offset == 0 ? nothing : l.conv_state, S′ = l.conv_state)
     cf = reshape(conv, (n, T * B))
 
     l2n(y) = Float32.(y) ./ .√(sum(abs2, Float32.(y); dims=1) .+ 1f-6)

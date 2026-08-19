@@ -2,6 +2,9 @@ using Vallmo
 using Vallmo: SafeTensors, checkpoint_shards, safetensors, tree, GGUF
 using Test
 using BFloat16s: BFloat16
+using CUDACore
+
+include("tiny.jl")
 
 # Build a GGUF v3 file by hand: magic, version, tensor/kv counts, metadata
 # key-values, tensor infos, then data aligned to general.alignment (32).
@@ -206,4 +209,10 @@ end
         @test_throws ErrorException Vallmo.tree(Dict("a" => [1], "a.b" => [2]))
     end
 
+
+    if CUDACore.functional()
+        include("spec.jl")
+    else
+        @info "skipping engine testsets (no functional CUDA device)"
+    end
 end
