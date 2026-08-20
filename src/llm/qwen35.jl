@@ -23,9 +23,12 @@
 #   degenerates to standard rope with theta=1e7. Nothing to implement.
 #   tie_word_embeddings: lm head IS the embedding — (D, vocab) K-major raw,
 #   exactly lm_head_argmax!'s W. Zero-copy tie. (27B: untied, own tensor.)
-#   Qwen3.8 note: output_gate_type = "swish" in its config, but the checkpoint
-#   verifiably uses the same o ⊙ sigmoid(gate) as Qwen3.5 — a silu gate
-#   produces token soup, sigmoid produces correct text. Field ignored.
+#   Qwen3.8 note: there are TWO output gates and output_gate_type names only
+#   one of them. It describes the deltanet gated norm — rmsnorm(out)·silu(z),
+#   swish == silu — which fused_deltanet already does. The attention o-gate
+#   is a separate, unconfigurable knob: o ⊙ sigmoid(gate), hardcoded in every
+#   reference (sglang fused_sigmoid_mul, vLLM Qwen3NextAttention) and
+#   verified here empirically — silu there produces token soup.
 #   mtp_* weights (multi-token prediction) sit in the tree, unread.
 
 using CUDACore: CUDACore, cu, CuArray, CuMatrix, CuVector
