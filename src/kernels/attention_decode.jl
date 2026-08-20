@@ -3,7 +3,11 @@
 # One new query token per (head, sequence). The GQA query group — the
 # QUERY_GROUP_SIZE query heads that share a KV head — is packed into the M
 # dimension, so the per-block matmul is M = QUERY_GROUP_SIZE and each K/V tile
-# is read once for the whole group.
+# is read once for the whole group. Tile dims must be pow2 but the group
+# need not be (Qwen3.8-27B: 24/4 = 6), so the wrapper exposes the group as
+# its own array dimension and the kernel works on GROUP_P = nextpow2(GROUP)
+# tiles: boundary padding zeroes the phantom query lanes on load, stores
+# truncate them, and the online softmax is per-lane so they never mix.
 #
 # Decode is bandwidth-bound, so parallelism comes from the grid: each block
 # owns one (kv_head, sequence, kv_split). `mha_decode_split_fwd` streams its
@@ -12,17 +16,17 @@
 # merges the N_SPLITS partials per (head, sequence) via log-sum-exp.
 
 function mha_decode_split_fwd(
-    Q::TileArray3, K::TileArray4, V::TileArray4,
-    O_partial::TileArray4,
-    M_partial::TileArray3{Float32},
-    L_partial::TileArray3{Float32},
+    Q::TileArray4, K::TileArray4, V::TileArray4,
+    O_partial,
+    M_partial::TileArray4{Float32},
+    L_partial::TileArray4{Float32},
     lengths::TileVector{Int32},
     qk_scale::Float32,
     Heads_KV::Int,
     Tc::Type,
     Dk::Int,
     Dv::Int,
-    GROUP::Int,
+    GROUP_P::Int,
     TILE_N::Int,
     SPLIT_SIZE::Int,
 )
@@ -42,16 +46,17 @@ function mha_decode_split_fwd(
 
     offs_n_tile = ct.arange(TILE_N) .- 1i32
 
-    m_i = fill(-Inf32, (1, GROUP))
-    l_i = zeros(Float32, (1, GROUP))
-    acc = zeros(Float32, (Dv, GROUP))
+    m_i = fill(-Inf32, (1, GROUP_P))
+    l_i = zeros(Float32, (1, GROUP_P))
+    acc = zeros(Float32, (Dv, GROUP_P))
 
-    q = ct.load(Q, (1, hₖ, b), (Dk, GROUP); padding_mode)
+    q = reshape(ct.load(Q, (1, 1, hₖ, b), (Dk, GROUP_P, 1, 1); padding_mode),
+                (Dk, GROUP_P))
 
     for j in j_lo:j_hi
         k = ct.load(K, (1, j, hₖ, b), (Dk, TILE_N); padding_mode, latency=2)
 
-        s_qk = muladd((k)ᵀ → Tc, q → Tc, zeros(Float32, (TILE_N, GROUP)))
+        s_qk = muladd((k)ᵀ → Tc, q → Tc, zeros(Float32, (TILE_N, GROUP_P)))
         # exp2 softmax: fold log2(e) into the scale (see mha_fwd). M_partial is
         # stored in these log2 units; mha_decode_combine matches them.
         s_qk = s_qk * qk_scale * inv(log(2f0))
@@ -81,34 +86,38 @@ function mha_decode_split_fwd(
     ct.@fpmode flush_to_zero=true begin
         o = acc .* ifelse.(l_i .== 0f0, 0f0, 1f0 ./ l_i)
     end
-    ct.store(O_partial, (1, hₖ, b, s), o → eltype(O_partial))
-    ct.store(M_partial, (hₖ, b, s), reshape(m_i, GROUP))
-    ct.store(L_partial, (hₖ, b, s), reshape(l_i, GROUP))
+    ct.store(O_partial, (1, 1, hₖ, b, s),
+             reshape(o → eltype(O_partial), (Dv, GROUP_P, 1, 1, 1)))
+    ct.store(M_partial, (1, hₖ, b, s), reshape(m_i, (GROUP_P, 1, 1, 1)))
+    ct.store(L_partial, (1, hₖ, b, s), reshape(l_i, (GROUP_P, 1, 1, 1)))
 
     return
 end
 
 function mha_decode_combine(
-    O::TileArray3,
-    O_partial::TileArray4,
-    M_partial::TileArray3{Float32},
-    L_partial::TileArray3{Float32},
+    O::TileArray4,
+    O_partial,
+    M_partial::TileArray4{Float32},
+    L_partial::TileArray4{Float32},
     Heads_KV::Int,
     Dv::Int,
-    GROUP::Int,
+    GROUP_P::Int,
     N_SPLITS::Int,
 )
     hb = ct.bid(1)
     b, hₖ = fldmod1(hb, Heads_KV)
 
-    m_i = fill(-Inf32, (1, GROUP))
-    l_i = zeros(Float32, (1, GROUP))
-    acc = zeros(Float32, (Dv, GROUP))
+    m_i = fill(-Inf32, (1, GROUP_P))
+    l_i = zeros(Float32, (1, GROUP_P))
+    acc = zeros(Float32, (Dv, GROUP_P))
 
     for s in 1i32:N_SPLITS
-        m_s = reshape(ct.load(M_partial, (hₖ, b, s), (GROUP,), latency=1), (1, GROUP))
-        l_s = reshape(ct.load(L_partial, (hₖ, b, s), (GROUP,), latency=1), (1, GROUP))
-        o_s = ct.load(O_partial, (1, hₖ, b, s), (Dv, GROUP))
+        m_s = reshape(ct.load(M_partial, (1, hₖ, b, s), (GROUP_P, 1, 1, 1), latency=1),
+                      (1, GROUP_P))
+        l_s = reshape(ct.load(L_partial, (1, hₖ, b, s), (GROUP_P, 1, 1, 1), latency=1),
+                      (1, GROUP_P))
+        o_s = reshape(ct.load(O_partial, (1, 1, hₖ, b, s), (Dv, GROUP_P, 1, 1, 1)),
+                      (Dv, GROUP_P))
 
         m_new = max.(m_i, m_s)
         # finite guard: m_new is -Inf only while every split seen so far is
@@ -126,7 +135,7 @@ function mha_decode_combine(
     ct.@fpmode flush_to_zero=true begin
         o = acc .* ifelse.(l_i .== 0f0, 0f0, 1f0 ./ l_i)
     end
-    ct.store(O, (1, hₖ, b), o → eltype(O))
+    ct.store(O, (1, 1, hₖ, b), reshape(o → eltype(O), (Dv, GROUP_P, 1, 1)))
 
     return
 end
@@ -149,21 +158,31 @@ function decode_attention!(
     iszero(H % Hk) ||
         throw(DimensionMismatch("Attention heads ($H) is not a multiple of key-value heads ($Hk)"))
 
-    query_group_size = H ÷ Hk
+    # the group-axis reshapes below are only valid on dense storage; a
+    # strided view would silently mis-bind (ReshapedArray loses strides)
+    Q isa CuArray && O isa CuArray || throw(ArgumentError(
+        "decode_attention! reshapes Q/O; pass dense CuArrays"))
+    group = H ÷ Hk
+    group_p = nextpow(2, group)                         # phantom lanes masked
     qk_scale = 1 / √Float32(Dk)
     split_size = cld(cld(L, n_splits), TILE_N) * TILE_N # tile-aligned boundaries
 
     (; O_partial, M_partial, L_partial) = scratch
+    Qg  = reshape(Q, (Dk, group, Hk, Batch))
+    Og  = reshape(O, (Dv, group, Hk, Batch))
+    Opg = reshape(O_partial, (Dv, group, Hk, Batch, :))
+    Mg  = reshape(M_partial, (group, Hk, Batch, :))
+    Lg  = reshape(L_partial, (group, Hk, Batch, :))
 
     @cutile(blocks=(n_splits, Hk * Batch),
         mha_decode_split_fwd(
-            Q, K, V, O_partial, M_partial, L_partial, lengths,
+            Qg, K, V, Opg, Mg, Lg, lengths,
             qk_scale,
             Hk,
             tensorcore,
             Constant(Dk),
             Constant(Dv),
-            Constant(query_group_size),
+            Constant(group_p),
             Constant(TILE_N),
             split_size,
         )
@@ -171,10 +190,10 @@ function decode_attention!(
 
     @cutile(blocks=Hk * Batch,
         mha_decode_combine(
-            O, O_partial, M_partial, L_partial,
+            Og, Opg, Mg, Lg,
             Hk,
             Constant(Dv),
-            Constant(query_group_size),
+            Constant(group_p),
             n_splits,
         )
     )

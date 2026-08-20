@@ -4,7 +4,7 @@
 import cuTile
 import cuTile as ct
 using cuTile: Constant, TFloat32
-using CUDACore: @cuda, i32
+using CUDACore: @cuda, i32, CuArray
 using Pol: Pol, alloc, Similar, Undef, Allocating, Arena, scratchspace,
     withspace, ambientspace
 

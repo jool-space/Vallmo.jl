@@ -228,7 +228,12 @@ function decode!(h, l::AttnLayer, m::Qwen35, gen, xn)
         positions = gen.positions, eps, offset = 1f0)
     knorm_rope_append!(l.K_cache, l.V_cache, k, v, l.kw,
         m.rope.cos, m.rope.sin; positions = gen.positions, eps, offset = 1f0)
-    (; O) = decode_attention(q, l.K_cache, l.V_cache; lengths = gen.positions)
+    # densify q: it is a stride-2 view (gate interleave), and the decode
+    # wrapper reshapes the group axis out of the head axis — only valid on
+    # dense storage
+    qd = alloc(BFloat16, Dh, Hq, B)
+    qd .= q
+    (; O) = decode_attention(qd, l.K_cache, l.V_cache; lengths = gen.positions)
     O .*= m.cfg.gate.(q_gate)
     linear!(h, reshape(O, :, B), l.Wo)
     return
