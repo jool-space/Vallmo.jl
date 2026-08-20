@@ -71,8 +71,14 @@ function SafeTensors(paths::AbstractVector{<:AbstractString})
             stop - start == prod(dims) * sizeof(T) ||
                 error("tensor $name: data_offsets disagree with dtype × shape")
             ptr = Ptr{T}(pointer(bytes) + datastart + start)
-            UInt(ptr) % sizeof(T) == 0 || error("tensor $name is misaligned for $T")
-            tensors[name] = unsafe_wrap(Array, ptr, dims; own=false)
+            if UInt(ptr) % sizeof(T) == 0
+                tensors[name] = unsafe_wrap(Array, ptr, dims; own=false)
+            else
+                # unpadded header (some writers don't 8-align it): the mmap
+                # can't be wrapped at this dtype — copy this tensor out
+                seg = bytes[datastart+start+1:datastart+stop]
+                tensors[name] = reshape(collect(reinterpret(T, seg)), dims)
+            end
         end
     end
     return SafeTensors(roots, tensors, metadata)

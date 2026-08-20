@@ -64,6 +64,21 @@ end
         noise = CuMatrix{Int32}(rand(MersenneTwister(7), Int32(1):Int32(512), L, B))
         sgen = Vallmo.Generation(B, max_new; T)
 
+        # a DFlash draft with random weights guesses garbage — the engine
+        # must still reproduce AR exactly (taps, ctx append, NAR forward,
+        # and the trash-column masking all run for real)
+        @testset "dflash (random weights)" begin
+            dcj, dst = tiny_dflash_checkpoint()
+            d = Vallmo.dflash(dcj, dst, m, sgen)
+            Vallmo.reset!(m)
+            r = Vallmo.generate_dflash!(m, d, sgen, ids; max_new_tokens = max_new)
+            @test r.tokens == ref.tokens
+            Vallmo.reset!(m)
+            rc = Vallmo.generate_dflash_captured!(m, d, sgen, ids; max_new_tokens = max_new)
+            @test rc.tokens == ref.tokens
+            m.tap[] = nothing               # detach
+        end
+
         for (name, table, full_acceptance) in (("oracle", oracle, true), ("noise", noise, false))
             @testset "$name draft, eager" begin
                 Vallmo.reset!(m)

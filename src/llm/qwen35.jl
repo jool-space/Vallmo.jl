@@ -66,6 +66,11 @@ struct Qwen35{CFG,E,H,NW,R,L,SP}
                         #   measures the true per-step byte requirement
     eos    :: Int32     # 1-based
     kept   :: Vector{Any}   # verify! → commit! hand-off (see the block verify)
+    tap    :: Base.RefValue{Any}   # nothing, or hidden-state taps (see dflash.jl):
+                        #   (; layers, X, prefill) — verify! copies the residual
+                        #   stream after layer i ∈ layers into X's row block
+                        #   (persistent storage: the reader runs a round later),
+                        #   prefill! parks the prompt's taps in prefill[]
 end
 
 # ── load ─────────────────────────────────────────────────────────────────────
@@ -128,7 +133,7 @@ function qwen35(cj::AbstractDict, st::AbstractDict; Ctx::Int, B::Int,
 
         return Qwen35(cfg, E, head, cu(w.norm.weight), rope_tables(cfg), layers,
                       Arena(CuVector{UInt8}(undef, arena_bytes)),
-                      Int32(tc["eos_token_id"] + 1), Any[])
+                      Int32(tc["eos_token_id"] + 1), Any[], Ref{Any}(nothing))
     end
 end
 
@@ -337,6 +342,7 @@ function verify!(m::Qwen35, gen)
     klen .= gen.positions .+ Int32(T - 1)
 
     rms_norm!((; Y = xn), x, first(m.layers).norm1; eps, offset = 1f0)
+    tap = m.tap[]
     for (i, l) in enumerate(m.layers)
         kept = keep(l, m, N)               # round-lived, carved below the layer's mark
         scratchspace() do
@@ -346,6 +352,14 @@ function verify!(m::Qwen35, gen)
         end
         next_w = i == length(m.layers) ? m.norm_w : m.layers[i+1].norm1
         fused_add_rms_norm!((; Y = xn, X′ = x), x, h, next_w; eps, offset = 1f0)
+        # x now holds the residual stream after layer i (HF hidden_states[i]);
+        # a tap copies it into persistent storage — the draft reads it NEXT
+        # round, after this round's frames have retracted
+        if tap !== nothing
+            for (j, li) in enumerate(tap.layers)
+                li == i && (uview(tap.X, (j-1)*D+1:j*D, :) .= x)
+            end
+        end
     end
     lm_head_argmax!((; Result = vec(gen.preds)), xn, m.head)
     return
@@ -531,6 +545,9 @@ function prefill!(m::Qwen35, gen, ids; offset::Int = 0)
 
     rms_norm!((; Y = xn), x, first(m.layers).norm1; eps, offset = 1f0)   # prologue (see step!)
 
+    tap = m.tap[]
+    Xp = tap === nothing ? nothing :
+         (tap.prefill[] = CUDACore.zeros(BFloat16, length(tap.layers) * D, T * B))
     for (i, l) in enumerate(m.layers)
         h = forward(l, m, xn, T, B; offset)
         fused_add_rms_norm!((; Y = xn, X′ = x), x, h, l.norm2; eps, offset = 1f0)
@@ -540,6 +557,11 @@ function prefill!(m::Qwen35, gen, ids; offset::Int = 0)
         h = linear(mid, l.mlp.Wd)
         next_w = i == length(m.layers) ? m.norm_w : m.layers[i+1].norm1
         fused_add_rms_norm!((; Y = xn, X′ = x), x, h, next_w; eps, offset = 1f0)
+        if Xp !== nothing
+            for (j, li) in enumerate(tap.layers)
+                li == i && (view(Xp, (j-1)*D+1:j*D, :) .= x)
+            end
+        end
     end
 
     xlast = view(reshape(xn, (D, T, B)), :, T, :)        # uniform T; ragged is M2+

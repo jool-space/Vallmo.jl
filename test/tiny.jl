@@ -60,3 +60,44 @@ function tiny_qwen35_checkpoint(;
     )
     return cj, st
 end
+
+# A tiny random DFlash draft shaped for the tiny target above — flat config
+# with dflash_config, keys at the root (fc, hidden_norm, norm, layers.N.*),
+# classic Qwen3 attention (no gate), full rope.
+function tiny_dflash_checkpoint(;
+    D = 256, Dh = 64, Hq = 4, Hkv = 2, inter = 384,
+    layer_types = ["sliding_attention", "full_attention"],
+    target_layer_ids = [0, 2], mask_id = 500,
+    rng = Random.MersenneTwister(1), scale = 0.2f0,
+)
+    r(dims...) = BFloat16.(randn(rng, Float32, dims...) .* scale)
+    st = Dict{String,Array}()
+    st["fc.weight"] = r(length(target_layer_ids) * D, D)
+    st["hidden_norm.weight"] = r(D)
+    st["norm.weight"] = r(D)
+    for i in 1:length(layer_types)
+        l = "layers.$(i-1)."
+        st[l * "input_layernorm.weight"] = r(D)
+        st[l * "post_attention_layernorm.weight"] = r(D)
+        st[l * "mlp.gate_proj.weight"] = r(D, inter)
+        st[l * "mlp.up_proj.weight"] = r(D, inter)
+        st[l * "mlp.down_proj.weight"] = r(inter, D)
+        st[l * "self_attn.q_proj.weight"] = r(D, Dh * Hq)
+        st[l * "self_attn.k_proj.weight"] = r(D, Dh * Hkv)
+        st[l * "self_attn.v_proj.weight"] = r(D, Dh * Hkv)
+        st[l * "self_attn.o_proj.weight"] = r(Dh * Hq, D)
+        st[l * "self_attn.q_norm.weight"] = r(Dh)
+        st[l * "self_attn.k_norm.weight"] = r(Dh)
+    end
+    cj = Dict{String,Any}(
+        "hidden_size" => D, "rms_norm_eps" => 1e-6, "head_dim" => Dh,
+        "num_attention_heads" => Hq, "num_key_value_heads" => Hkv,
+        "intermediate_size" => inter,
+        "rope_parameters" => Dict{String,Any}("rope_theta" => 1e7),
+        "layer_types" => layer_types, "sliding_window" => 4096,
+        "dflash_config" => Dict{String,Any}(
+            "block_size" => 8, "mask_token_id" => mask_id,
+            "target_layer_ids" => target_layer_ids),
+    )
+    return cj, st
+end
