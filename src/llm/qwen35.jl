@@ -22,7 +22,10 @@
 #   stream* feeds each frequency; text-only runs have t=h=w, so the table
 #   degenerates to standard rope with theta=1e7. Nothing to implement.
 #   tie_word_embeddings: lm head IS the embedding — (D, vocab) K-major raw,
-#   exactly lm_head_argmax!'s W. Zero-copy tie.
+#   exactly lm_head_argmax!'s W. Zero-copy tie. (27B: untied, own tensor.)
+#   Qwen3.8 note: output_gate_type = "swish" in its config, but the checkpoint
+#   verifiably uses the same o ⊙ sigmoid(gate) as Qwen3.5 — a silu gate
+#   produces token soup, sigmoid produces correct text. Field ignored.
 #   mtp_* weights (multi-token prediction) sit in the tree, unread.
 
 using CUDACore: CUDACore, cu, CuArray, CuMatrix, CuVector
@@ -117,8 +120,6 @@ function qwen35(cj::AbstractDict, st::AbstractDict; Ctx::Int, B::Int,
         convK = Int(tc["linear_conv_kernel_dim"]),
         inter = Int(tc["intermediate_size"]),
         layer_types = String.(tc["layer_types"]),
-        # Qwen3.8 gates attention output with swish; Qwen3.5 with sigmoid
-        gate = get(tc, "output_gate_type", "sigmoid") == "swish" ? silu : sigmoid,
         Ctx, B,
     )
 
@@ -234,7 +235,7 @@ function decode!(h, l::AttnLayer, m::Qwen35, gen, xn)
     qd = alloc(BFloat16, Dh, Hq, B)
     qd .= q
     (; O) = decode_attention(qd, l.K_cache, l.V_cache; lengths = gen.positions)
-    O .*= m.cfg.gate.(q_gate)
+    O .*= sigmoid.(q_gate)
     linear!(h, reshape(O, :, B), l.Wo)
     return
 end
@@ -397,7 +398,7 @@ function verify!(h, l::AttnLayer, m::Qwen35, gen, xn, posN, klen, kept)
     attention!((; O), qT, l.K_cache, l.V_cache; causal = true, k_lengths = klen)
     Og = alloc(BFloat16, Dh, Hq, T, B)
     Og .= PermutedDimsArray(O, (1, 3, 2, 4)) .*
-          m.cfg.gate.(view(qkv4, :, 2:2:2Hq, :, :))
+          sigmoid.(view(qkv4, :, 2:2:2Hq, :, :))
     linear!(h, reshape(Og, :, N), l.Wo)
     return
 end
@@ -499,7 +500,7 @@ function forward(l::AttnLayer, m::Qwen35, xn, T, B; offset::Int = 0)
     attention!((; O = o), BFloat16.(qr),
         view(l.K_cache, :, 1:offset+T, :, :), view(l.V_cache, :, 1:offset+T, :, :);
         causal = true)
-    o .*= m.cfg.gate.(tsecond(Float32.(g)))
+    o .*= sigmoid.(tsecond(Float32.(g)))
     return linear(reshape(permutedims(o, (1, 3, 2, 4)), (Dh * Hq, T * B)), l.Wo)
 end
 
