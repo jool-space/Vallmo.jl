@@ -65,41 +65,47 @@ function lm_head_argmax_split_fwd(
     return
 end
 
+# One block per sequence, small (TILE_T, 1) column chunks. The obvious
+# (TILE_T, B) single-block layout scalarizes into TILE_T·B-element
+# straight-line PTX — at (1024, 16) that is ~100k virtual registers and
+# ptxas takes half an hour. Per-lane running (val, idx) pairs keep the
+# tile at ≤256 elements; a lane tie keeps the earlier chunk (smaller tile
+# row ⇒ smaller vocab range ⇒ smaller index), and the final cross-lane
+# min preserves the smallest-index-on-ties contract.
 function lm_head_argmax_combine(
     Result::TileVector{Int32},
     LocalMax::TileMatrix{Float32},
     LocalIdx::TileMatrix{Int32},
-    B::Int,
     TILE_T::Int,
 )
     padding_mode = ct.PaddingMode.Zero
+    b = ct.bid(1)
     num_tiles = size(LocalMax, 1)
     num_chunks = ct.num_tiles(LocalMax, 1, (TILE_T, 1))
 
     offs_t = ct.arange(TILE_T) .- 1i32
 
-    best_val = fill(-Inf32, (1, B))
-    best_idx = zeros(Int32, (1, B))
+    best_val = fill(-Inf32, (TILE_T, 1))
+    best_idx = fill(typemax(Int32), (TILE_T, 1))
 
     for t in 1i32:num_chunks
-        vals = ct.load(LocalMax, (t, 1), (TILE_T, B); padding_mode) → Float32
-        idxs = ct.load(LocalIdx, (t, 1), (TILE_T, B); padding_mode) → Int32
+        vals = ct.load(LocalMax, (t, b), (TILE_T, 1); padding_mode) → Float32
+        idxs = ct.load(LocalIdx, (t, b), (TILE_T, 1); padding_mode) → Int32
 
         # Zero-padded rows past num_tiles would beat negative logits; mask them.
         rows = (t - 1i32) * Int32(TILE_T) .+ offs_t
         vals = ifelse.(rows .< Int32(num_tiles), vals, Float32(-Inf32))
 
-        chunk_max = maximum(vals, dims=1)
-        is_max = vals .== chunk_max
-        chunk_idx = minimum(ifelse.(is_max, idxs, typemax(Int32)), dims=1)
-
-        # Strict > keeps the earlier (smaller-index) chunk on cross-chunk ties.
-        take = chunk_max .> best_val
-        best_idx = ifelse.(take, chunk_idx, best_idx)
-        best_val = max.(best_val, chunk_max)
+        # Strict > keeps the earlier (smaller-index) chunk on lane ties.
+        take = vals .> best_val
+        best_idx = ifelse.(take, idxs, best_idx)
+        best_val = max.(best_val, vals)
     end
 
-    ct.store(Result, (1,), reshape(best_idx, B))
+    lane_max = maximum(best_val, dims=1)
+    is_max = best_val .== lane_max
+    idx = minimum(ifelse.(is_max, best_idx, typemax(Int32)), dims=1)
+    ct.store(Result, (b,), reshape(idx, (1,)))
 
     return
 end
@@ -136,11 +142,10 @@ function lm_head_argmax!(
         )
     )
 
-    TILE_T = min(nextpow(2, num_tiles), 1024)
-    @cutile(blocks=1,
+    TILE_T = min(nextpow(2, num_tiles), 256)
+    @cutile(blocks=(B,),
         lm_head_argmax_combine(
             Result, LocalMax, LocalIdx,
-            Constant(B),
             Constant(TILE_T),
         )
     )
