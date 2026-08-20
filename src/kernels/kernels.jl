@@ -35,6 +35,7 @@ tensorcore_type(::Type{Float32}) = TFloat32
 sigmoid(x) = 1 / (1 + exp(-x))
 silu(x) = x / (1 + exp(-x))
 
+include("gemv.jl")
 include("rms_norm.jl")
 include("residual_norm.jl")
 include("attention.jl")

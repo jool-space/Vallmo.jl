@@ -32,12 +32,18 @@ using CUDACore: CUDACore, cu, CuArray, CuMatrix, CuVector
 using Stiletto: Stiletto
 
 # linear: `y = Wᵀx` with W stored (in, out) — K-major, the checkpoint's own
-# orientation (and the one narrow types want). A cuDNN matmul through
-# Stiletto's jit: compiled once per shape signature, then a cached plan
-# replay into the caller's buffers.
+# orientation (and the one narrow types want). Two routes by batch width:
+# small N (decode, block verify) takes the cuTile GEMV — cuBLAS gemvx
+# streams at only ~175 GB/s at these K on GB10, the tile kernel at ~230;
+# large N (prefill) takes cuDNN through Stiletto's jit — compiled once per
+# shape signature, then a cached plan replay into the caller's buffers.
 _linear!(y, Wᵀ, x) = (Stiletto.mul!(y, Wᵀ, x); nothing)
 function linear!(y, x, W)
-    Stiletto.jit(_linear!, y, PermutedDimsArray(W, (2, 1)), x)
+    if size(x, 2) <= GEMV_MAX_N
+        gemv!(y, x, W)
+    else
+        Stiletto.jit(_linear!, y, PermutedDimsArray(W, (2, 1)), x)
+    end
     return y
 end
 linear(x, W) = linear!(similar(x, size(W, 2), size(x, 2)), x, W)
