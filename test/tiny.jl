@@ -101,3 +101,54 @@ function tiny_dflash_checkpoint(;
     )
     return cj, st
 end
+
+# A tiny random DFlash2 draft: grouped dynamic convs, candidate selector,
+# global is_causal=false, block_size 8-style config.
+function tiny_dflash2_checkpoint(;
+    D = 256, Dh = 64, Hq = 4, Hkv = 2, inter = 384,
+    layer_types = ["sliding_attention", "sliding_attention"],
+    target_layer_ids = [0, 2], mask_id = 500,
+    convK = 2, group = 16, rank = 32, top_k = 8,
+    rng = Random.MersenneTwister(2), scale = 0.2f0,
+)
+    r(dims...) = BFloat16.(randn(rng, Float32, dims...) .* scale)
+    ng = D ÷ group
+    st = Dict{String,Array}()
+    st["fc.weight"] = r(length(target_layer_ids) * D, D)
+    st["hidden_norm.weight"] = r(D)
+    st["norm.weight"] = r(D)
+    st["candidate_selector.hidden_projection.weight"] = r(D, rank)
+    st["candidate_selector.predecessor_codebook"] = r(rank, 512)
+    st["candidate_selector.successor_codebook"] = r(rank, 512)
+    for i in 1:length(layer_types)
+        l = "layers.$(i-1)."
+        st[l * "input_layernorm.weight"] = r(D)
+        st[l * "post_attention_layernorm.weight"] = r(D)
+        st[l * "mlp.gate_proj.weight"] = r(D, inter)
+        st[l * "mlp.up_proj.weight"] = r(D, inter)
+        st[l * "mlp.down_proj.weight"] = r(inter, D)
+        st[l * "self_attn.q_proj.weight"] = r(D, Dh * Hq)
+        st[l * "self_attn.k_proj.weight"] = r(D, Dh * Hkv)
+        st[l * "self_attn.v_proj.weight"] = r(D, Dh * Hkv)
+        st[l * "self_attn.o_proj.weight"] = r(Dh * Hq, D)
+        st[l * "self_attn.q_norm.weight"] = r(Dh)
+        st[l * "self_attn.k_norm.weight"] = r(Dh)
+        for c in ("attention_conv", "mlp_conv")
+            st[l * c * ".base_kernel"] = r(D, convK, 2)
+            st[l * c * ".kernel_projection.weight"] = r(D, 2convK * ng)
+        end
+    end
+    cj = Dict{String,Any}(
+        "hidden_size" => D, "rms_norm_eps" => 1e-6, "head_dim" => Dh,
+        "num_attention_heads" => Hq, "num_key_value_heads" => Hkv,
+        "intermediate_size" => inter, "is_causal" => false,
+        "rope_parameters" => Dict{String,Any}("rope_theta" => 1e7),
+        "layer_types" => layer_types, "sliding_window" => 4096,
+        "dflash_config" => Dict{String,Any}(
+            "block_size" => 8, "mask_token_id" => mask_id,
+            "conv_kernel_size" => convK, "conv_group_size" => group,
+            "selector_rank" => rank, "selector_top_k" => top_k,
+            "target_layer_ids" => target_layer_ids),
+    )
+    return cj, st
+end

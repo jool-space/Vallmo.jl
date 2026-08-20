@@ -168,3 +168,63 @@ end
 
 Pol.@takes_space lm_head_argmax!
 const lm_head_argmax = Allocating(lm_head_argmax!)
+
+# ── exact top-K over materialized logits ─────────────────────────────────────
+#
+# DFlash2's candidate selector needs the top-K logit VALUES and ids per
+# block position — argmax's fused-GEMV trick doesn't extend cheaply to
+# K-selection, and the logits matrix for a block is small ((vocab, T·B)
+# f32 ≈ 8 MB), so the caller materializes it with one `linear!` (the
+# weight read is the same either way) and this kernel does K selection
+# passes per column: scan for the max, record it, knock it out with a
+# −Inf scatter, repeat. DESTRUCTIVE on L — it is scratch by contract.
+# Reads K·vocab·4 bytes per column — trivial next to the head GEMM.
+function topk_columns_fwd(
+    L::TileMatrix{Float32},
+    Vals::TileMatrix{Float32},
+    Ids::TileMatrix{Int32},
+    K::Int,
+    TILE::Int,
+)
+    padding_mode = ct.PaddingMode.Zero
+    b = ct.bid(1)
+    V = size(L, 1)
+    nch = ct.num_tiles(L, 1, (TILE, 1))
+    offs = ct.arange(TILE) .- 1i32                     # 0-based lane rows
+    for j in 1i32:Int32(K)
+        best_val = fill(-Inf32, (TILE, 1))
+        best_row = fill(typemax(Int32), (TILE, 1))
+        for c in 1i32:nch
+            v = ct.load(L, (c, b), (TILE, 1); padding_mode)
+            rows0 = (c - 1i32) * Int32(TILE) .+ offs
+            v = ifelse.(rows0 .< Int32(V), v, Float32(-Inf32))
+            take = v .> best_val                        # ties keep earlier chunk
+            best_row = ifelse.(take, rows0, best_row)
+            best_val = max.(v, best_val)
+        end
+        m = maximum(best_val, dims=1)
+        row0 = minimum(ifelse.(best_val .== m, best_row, typemax(Int32)), dims=1)
+        ct.store(Vals, (j, b), m)
+        ct.store(Ids, (j, b), row0 .+ 1i32)
+        r1 = reshape(row0 .+ 1i32, (1,))
+        ct.scatter(L, (r1, r1 .* 0i32 .+ b), fill(-Inf32, (1,)))
+    end
+    return
+end
+
+"""
+    topk_columns!((; Vals, Ids), L; TILE = 512)
+
+Per-column exact top-K of `L :: (V, N) Float32`: `Vals/Ids :: (K, N)`,
+values descending, ids 1-based, ties to the smaller id. MUTATES `L`
+(selected entries become −Inf) — pass scratch.
+"""
+function topk_columns!((; Vals, Ids), L; TILE = 512)
+    @sizes begin
+        L    => (V, N)
+        Vals => (K, N)
+        Ids  => (K, N)
+    end
+    @cutile(blocks=(N,),
+        topk_columns_fwd(L, Vals, Ids, Constant(K), Constant(TILE)))
+end

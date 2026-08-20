@@ -45,6 +45,8 @@ struct DFlashDraft{CFG,W,V,R,L}
     rope    :: R                    # own tables (full rope, own theta)
     layers  :: L
     tapX    :: CuMatrix{BFloat16}   # (K·D, T·B) — verify! writes, draft! reads
+    sel     :: Any                  # DFlash2 candidate selector: (; Wh, pred_cb,
+                                    #   succ_cb, K, R), or nothing (v1: argmax)
 end
 
 function dflash(dir::AbstractString, target::Qwen35, gen; kws...)
@@ -67,6 +69,7 @@ function dflash(cj::AbstractDict, st::AbstractDict, target::Qwen35, gen)
         theta = Float64(cj["rope_parameters"]["rope_theta"]),
         inter = Int(cj["intermediate_size"]),
         mask_id = Int32(dc["mask_token_id"] + 1),
+        Gsz = Int(get(dc, "conv_group_size", 0)),
         Ctx, B, T,
     )
     cfg.D == target.cfg.D || error("draft hidden $(cfg.D) ≠ target $(target.cfg.D)")
@@ -74,6 +77,10 @@ function dflash(cj::AbstractDict, st::AbstractDict, target::Qwen35, gen)
     Ctx <= window + 1 || error(
         "sliding-window masking is unimplemented; Ctx $Ctx > window $window")
     tap_layers = Int.(dc["target_layer_ids"]) .+ 1       # HF 0-based → ours
+    v2 = haskey(dc, "selector_rank")                     # DFlash2: convs + selector
+    causal_global = get(cj, "is_causal", nothing)        # global override (DFlash2)
+    gconv(cw) = (; base = cu(cw.base_kernel),            # (D, K_conv, 2)
+                   Wkp = cu(cw.kernel_projection.weight))
 
     GC.@preserve st begin
         w = tree(st)
@@ -88,13 +95,22 @@ function dflash(cj::AbstractDict, st::AbstractDict, target::Qwen35, gen)
                 qw = cu(sa.q_norm.weight), kw = cu(sa.k_norm.weight),
                 K_cache = CUDACore.zeros(BFloat16, cfg.Dh, Ctx, cfg.Hkv, B),
                 V_cache = CUDACore.zeros(BFloat16, cfg.Dh, Ctx, cfg.Hkv, B),
-                causal = String(cj["layer_types"][i]) == "sliding_attention",
+                causal = something(causal_global,
+                                   String(cj["layer_types"][i]) == "sliding_attention"),
                 mlp = mlp_parts(lw.mlp),
+                aconv = v2 ? gconv(lw.attention_conv) : nothing,
+                mconv = v2 ? gconv(lw.mlp_conv) : nothing,
             )
         end
         tapX = CUDACore.zeros(BFloat16, length(tap_layers) * cfg.D, T * B)
+        sel = v2 ? (;
+            Wh = cu(w.candidate_selector.hidden_projection.weight),   # (D, R)
+            pred_cb = cu(w.candidate_selector.predecessor_codebook),  # (R, V)
+            succ_cb = cu(w.candidate_selector.successor_codebook),
+            K = Int(dc["selector_top_k"]), R = Int(dc["selector_rank"]),
+        ) : nothing
         d = DFlashDraft(cfg, cu(w.fc.weight), cu(w.hidden_norm.weight),
-                        cu(w.norm.weight), rope_tables(cfg), layers, tapX)
+                        cu(w.norm.weight), rope_tables(cfg), layers, tapX, sel)
     end
     target.tap[] = (; layers = tap_layers, X = tapX, prefill = Ref{Any}(nothing))
     return d
@@ -127,6 +143,27 @@ function append_ctx!(d::DFlashDraft, X, positions, lengths)
     return
 end
 
+# DFlash2's GroupedDynamicCausalConv, K_conv = 2 flattened to two fused
+# broadcasts: y[t] = (b₀+dyn₀[t])⊙x[t] + (b₁+dyn₁[t])⊙x[t−1], zero left
+# pad — block-local, no ring, no cross-round state. `dyn` is the
+# kernel_projection output (2·K_conv·groups rows: group fastest, then
+# offset, then phase j ∈ {1 = prepare, 2 = finish}); base is (D, K_conv, 2);
+# the dynamic term broadcasts per group of `G` channels. y and x must not
+# alias (the shifted term reads x[t−1]).
+function grouped_conv!(y, x, dyn, base, j::Int, G::Int, T::Int, B::Int)
+    D = size(x, 1)
+    ng = D ÷ G
+    X = reshape(x, G, ng, T, B)
+    Y = reshape(y, G, ng, T, B)
+    b0 = reshape(view(base, :, 1, j), G, ng)
+    b1 = reshape(view(base, :, 2, j), G, ng)
+    d0 = reshape(view(dyn, (j - 1) * 2ng .+ (1:ng), :), 1, ng, T, B)
+    d1 = reshape(view(dyn, (j - 1) * 2ng + ng .+ (1:ng), :), 1, ng, T, B)
+    Y .= (b0 .+ d0) .* X
+    view(Y, :, :, 2:T, :) .+= (b1 .+ view(d1, :, :, 2:T, :)) .* view(X, :, :, 1:T-1, :)
+    return y
+end
+
 function draft!(d::DFlashDraft, m::Qwen35, gen)
     (; D, Dh, Hq, Hkv, eps, mask_id, Ctx, B) = d.cfg
     T = gen.T
@@ -146,14 +183,27 @@ function draft!(d::DFlashDraft, m::Qwen35, gen)
     klen = alloc(Int32, B)
     klen .= gen.positions .+ Int32(T - 1)
 
-    # 3. the NAR forward
+    # 3. the NAR forward. DFlash2 sandwiches attention and MLP between the
+    # two phases of a grouped dynamic conv: prepare convolves the normed
+    # input (and yields the finish coefficients), finish convolves the
+    # sub-block's output before the residual add.
+    (; Gsz) = d.cfg
     rms_norm!((; Y = xn), x, first(d.layers).norm1; eps, offset = 0f0)
     for (i, l) in enumerate(d.layers)
         scratchspace() do
+            xin = xn
+            dynA = nothing
+            if l.aconv !== nothing
+                dynA = alloc(BFloat16, size(l.aconv.Wkp, 2), N)
+                linear!(dynA, xn, l.aconv.Wkp)
+                xc = alloc(BFloat16, D, N)
+                grouped_conv!(xc, xn, dynA, l.aconv.base, 1, Gsz, T, B)
+                xin = xc
+            end
             q = alloc(BFloat16, Dh * Hq, N)
-            linear!(q, xn, l.Wq)
+            linear!(q, xin, l.Wq)
             kv = alloc(BFloat16, Dh * 2Hkv, N)
-            linear!(kv, xn, l.Wkv)
+            linear!(kv, xin, l.Wkv)
             q3 = reshape(q, (Dh, Hq, N))
             k, v = splitaxis(reshape(kv, (Dh, 2Hkv, N)), (Hkv, Hkv); dims = 2)
             qnorm_rope!(q3, l.qw, d.rope.cos, d.rope.sin;
@@ -168,17 +218,51 @@ function draft!(d::DFlashDraft, m::Qwen35, gen)
             Ot = alloc(BFloat16, Dh, Hq, T, B)
             Ot .= PermutedDimsArray(O, (1, 3, 2, 4))
             linear!(h, reshape(Ot, :, N), l.Wo)
+            if l.aconv !== nothing
+                hc = alloc(BFloat16, D, N)
+                grouped_conv!(hc, h, dynA, l.aconv.base, 2, Gsz, T, B)
+                h .= hc
+            end
             fused_add_rms_norm!((; Y = xn, X′ = x), x, h, l.norm2; eps, offset = 0f0)
-            mlp!(h, l.mlp, d.cfg, xn)
+            if l.mconv !== nothing
+                dynM = alloc(BFloat16, size(l.mconv.Wkp, 2), N)
+                linear!(dynM, xn, l.mconv.Wkp)
+                mc = alloc(BFloat16, D, N)
+                grouped_conv!(mc, xn, dynM, l.mconv.base, 1, Gsz, T, B)
+                mlp!(h, l.mlp, d.cfg, mc)
+                hc = alloc(BFloat16, D, N)
+                grouped_conv!(hc, h, dynM, l.mconv.base, 2, Gsz, T, B)
+                h .= hc
+            else
+                mlp!(h, l.mlp, d.cfg, xn)
+            end
         end
         next_w = i == length(d.layers) ? d.norm_w : d.layers[i+1].norm1
         fused_add_rms_norm!((; Y = xn, X′ = x), x, h, next_w; eps, offset = 0f0)
     end
 
-    # 4. masked positions predict their own tokens, via the target's head
-    preds = alloc(Int32, T, B)
-    lm_head_argmax!((; Result = vec(preds)), xn, m.head)
-    uview(gen.block, 2:T, :) .= uview(preds, 2:T, :)
+    # 4. masked positions predict their own tokens, via the target's head.
+    # v1: independent argmax per position. DFlash2: exact top-K logits per
+    # position, then the pairwise selector walks one coherent path and
+    # writes it into the block itself.
+    if d.sel === nothing
+        preds = alloc(Int32, T, B)
+        lm_head_argmax!((; Result = vec(preds)), xn, m.head)
+        uview(gen.block, 2:T, :) .= uview(preds, 2:T, :)
+    else
+        (; K, R) = d.sel
+        V = size(m.head, 2)
+        logits = alloc(Float32, V, N)              # scratch; topk consumes it
+        linear!(logits, xn, m.head)
+        topvals = alloc(Float32, K, T, B)
+        topids  = alloc(Int32, K, T, B)
+        topk_columns!((; Vals = reshape(topvals, K, N), Ids = reshape(topids, K, N)),
+                      logits)
+        Hp = alloc(BFloat16, R, N)
+        linear!(Hp, xn, d.sel.Wh)
+        selector_chain!(gen.block, topvals, topids, reshape(Hp, (R, T, B)),
+                        d.sel.pred_cb, d.sel.succ_cb)
+    end
     return
 end
 

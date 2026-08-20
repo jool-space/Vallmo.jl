@@ -79,6 +79,20 @@ end
             m.tap[] = nothing               # detach
         end
 
+        # DFlash2: grouped dynamic convs + top-K/selector path — same
+        # engine invariant, exact vs AR with random draft weights
+        @testset "dflash2 (random weights)" begin
+            dcj, dst = tiny_dflash2_checkpoint()
+            d = Vallmo.dflash(dcj, dst, m, sgen)
+            Vallmo.reset!(m)
+            r = Vallmo.generate_dflash!(m, d, sgen, ids; max_new_tokens = max_new)
+            @test r.tokens == ref.tokens
+            Vallmo.reset!(m)
+            rc = Vallmo.generate_dflash_captured!(m, d, sgen, ids; max_new_tokens = max_new)
+            @test rc.tokens == ref.tokens
+            m.tap[] = nothing               # detach
+        end
+
         for (name, table, full_acceptance) in (("oracle", oracle, true), ("noise", noise, false))
             @testset "$name draft, eager" begin
                 Vallmo.reset!(m)

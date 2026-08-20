@@ -117,6 +117,8 @@ function qwen35(cj::AbstractDict, st::AbstractDict; Ctx::Int, B::Int,
         convK = Int(tc["linear_conv_kernel_dim"]),
         inter = Int(tc["intermediate_size"]),
         layer_types = String.(tc["layer_types"]),
+        # Qwen3.8 gates attention output with swish; Qwen3.5 with sigmoid
+        gate = get(tc, "output_gate_type", "sigmoid") == "swish" ? silu : sigmoid,
         Ctx, B,
     )
 
@@ -227,7 +229,7 @@ function decode!(h, l::AttnLayer, m::Qwen35, gen, xn)
     knorm_rope_append!(l.K_cache, l.V_cache, k, v, l.kw,
         m.rope.cos, m.rope.sin; positions = gen.positions, eps, offset = 1f0)
     (; O) = decode_attention(q, l.K_cache, l.V_cache; lengths = gen.positions)
-    O .*= sigmoid.(q_gate)
+    O .*= m.cfg.gate.(q_gate)
     linear!(h, reshape(O, :, B), l.Wo)
     return
 end
@@ -390,7 +392,7 @@ function verify!(h, l::AttnLayer, m::Qwen35, gen, xn, posN, klen, kept)
     attention!((; O), qT, l.K_cache, l.V_cache; causal = true, k_lengths = klen)
     Og = alloc(BFloat16, Dh, Hq, T, B)
     Og .= PermutedDimsArray(O, (1, 3, 2, 4)) .*
-          sigmoid.(view(qkv4, :, 2:2:2Hq, :, :))
+          m.cfg.gate.(view(qkv4, :, 2:2:2Hq, :, :))
     linear!(h, reshape(Og, :, N), l.Wo)
     return
 end
@@ -492,7 +494,7 @@ function forward(l::AttnLayer, m::Qwen35, xn, T, B; offset::Int = 0)
     attention!((; O = o), BFloat16.(qr),
         view(l.K_cache, :, 1:offset+T, :, :), view(l.V_cache, :, 1:offset+T, :, :);
         causal = true)
-    o .*= sigmoid.(tsecond(Float32.(g)))
+    o .*= m.cfg.gate.(tsecond(Float32.(g)))
     return linear(reshape(permutedims(o, (1, 3, 2, 4)), (Dh * Hq, T * B)), l.Wo)
 end
 
