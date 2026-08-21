@@ -32,7 +32,8 @@ strip_think(s) = replace(s, r"<think>.*?</think>\s*"s => "")
 # `system_extra` is the reasoning-effort instruction Qwen3.8's official
 # template injects: prefixed onto a leading system message if the request
 # has one, emitted as its own system block otherwise.
-function render_chat(messages; enable_think::Bool=true, system_extra=nothing)
+function render_chat(messages; enable_think::Bool=true, system_extra=nothing,
+                     tail::Bool=true)
     io = IOBuffer()
     injected = system_extra === nothing
     for (i, m) in enumerate(messages)
@@ -50,8 +51,10 @@ function render_chat(messages; enable_think::Bool=true, system_extra=nothing)
         print(io, "<|im_start|>", role, "\n", text, "<|im_end|>\n")
     end
     injected || print(io, "<|im_start|>system\n", system_extra, "<|im_end|>\n")
-    print(io, "<|im_start|>assistant\n")
-    enable_think || print(io, "<think>\n\n</think>\n\n")
+    if tail
+        print(io, "<|im_start|>assistant\n")
+        enable_think || print(io, "<think>\n\n</think>\n\n")
+    end
     return String(take!(io))
 end
 
@@ -89,6 +92,9 @@ end
 
 struct Job
     ids     :: Matrix{Int32}   # (T, 1) host, 1-based; the worker moves it over
+    split   :: Int             # tokens of stable history prefix (through the
+                               #   last <|im_end|>\n) — the cacheable region;
+                               #   0 when no stable prefix could be verified
     max_new :: Int
     out     :: Channel{Any}    # (:delta, str)… then (:done, meta) | (:error, msg)
 end
@@ -98,31 +104,43 @@ end
 # except a trailing replacement char (a token split mid-UTF-8), which is
 # withheld until its partner token lands.
 function serve_worker(model, gencall, eos, tok, jobs)
-    # Prefix cache, one conversation slot: `snap` is the recurrent state
-    # right after prefilling `cached` (think-blocks are stripped from
-    # history by the template, so the *generated* sequence is never a
-    # prefix of the next prompt — the post-prefill state is). A request
-    # whose ids strictly extend `cached` restores and prefills only the
-    # suffix; anything else resets and prefills in full.
+    # Prefix cache, one conversation slot, keyed on the HISTORY boundary
+    # (through the last <|im_end|>\n): the generation tail
+    # ("<|im_start|>assistant\n" + optional empty think block) is NOT what
+    # the next prompt contains at those positions, so caching the full
+    # prompt misses every turn. The history prefix ends against a special
+    # token, so its encoding is stable inside any longer prompt. Prefill
+    # runs in two stages: extend the snapshot to the new history boundary
+    # (max_new = 1 ⇒ prefill only), then prefill the volatile tail and
+    # generate. Rollbacks/regenerations hit too — same history prefix.
     cached = Int32[]
     snap = nothing
     for job in jobs
         try
             ids_h = vec(job.ids)
             Tc = length(cached)
-            hit = snap !== nothing && 0 < Tc < length(ids_h) &&
+            hit = snap !== nothing && 0 < Tc <= job.split &&
                   Base.view(ids_h, 1:Tc) == cached   # Base.: Tachikoma claims `view`
             if hit
                 Vallmo.restore!(model, snap)
             else
+                if snap !== nothing && !isempty(cached)
+                    d = findfirst(i -> ids_h[i] != cached[i], 1:min(Tc, length(ids_h)))
+                    d === nothing ||
+                        @info "cache miss: prompts diverge at token $d of $Tc" cached_id = cached[d] got_id = ids_h[d]
+                end
                 Vallmo.reset!(model)
+                cached = Int32[]
                 Tc = 0
             end
-            cached = Int32[]        # invalid until the new snapshot lands
-            on_prefilled = () -> begin
+            reused = Tc
+            if job.split > Tc                  # stage 1: history → snapshot
+                seg = CUDACore.CuMatrix{Int32}(reshape(ids_h[Tc+1:job.split], :, 1))
+                gencall(seg; max_new_tokens = 1, prefill_offset = Tc)
                 snap = snap === nothing ? Vallmo.snapshot(model) :
                                           Vallmo.snapshot!(snap, model)
-                cached = ids_h
+                cached = ids_h[1:job.split]
+                Tc = job.split
             end
             ids = CUDACore.CuMatrix{Int32}(reshape(ids_h[Tc+1:end], :, 1))
             acc = Int32[]
@@ -153,10 +171,10 @@ function serve_worker(model, gencall, eos, tok, jobs)
                 emit!()
             end
             out = gencall(ids; on_tokens, max_new_tokens = job.max_new,
-                          prefill_offset = Tc, on_prefilled)
-            Tc > 0 ?
-                @info("prefix cache: reused $Tc tokens, prefilled $(size(ids, 1))") :
-                @info("prefix cache: miss (rollback or new conversation), prefilled $(size(ids, 1))")
+                          prefill_offset = Tc)
+            reused > 0 ?
+                @info("prefix cache: reused $reused tokens, prefilled $(length(ids_h) - reused)") :
+                @info("prefix cache: miss (new conversation), prefilled $(length(ids_h))")
             tpr = get(out.timing, :tokens_per_round, nothing)
             @info string("generated ", length(acc), " tokens @ ",
                 round(out.timing.tok_s; digits = 1), " tok/s decode",
@@ -166,9 +184,10 @@ function serve_worker(model, gencall, eos, tok, jobs)
             put!(job.out, (:done, (;
                 finish = hit_eos ? "stop" : "length",
                 completion_tokens = length(acc),
-                reused = Tc,
+                reused,
                 timing = out.timing)))
         catch err
+            cached = Int32[]        # model state is mid-something — don't reuse
             if err isa InvalidStateException      # handler closed `out`: client gone
                 @info "generation aborted (client disconnected)"
             else
@@ -196,10 +215,18 @@ end
 
 function handle_chat(http, st)
     body = JSON.parse(String(read(http)))
-    prompt = render_chat(body["messages"]; st.system_extra,
-                         enable_think = get(body, "enable_thinking", true) === true)
+    enable_think = get(body, "enable_thinking", true) === true
+    prompt = render_chat(body["messages"]; st.system_extra, enable_think)
     ids = Bop.encode(st.tok, prompt).ids .+ 1            # 0-based → 1-based
     T = length(ids)
+    # The cacheable history prefix (everything before the generation tail);
+    # verified against the full encoding — the boundary sits on a special
+    # token so this always holds, but a mismatch degrades to no caching
+    # rather than a wrong restore.
+    hist = render_chat(body["messages"]; st.system_extra, enable_think, tail = false)
+    ids_hist = Bop.encode(st.tok, hist).ids .+ 1
+    split = length(ids_hist)
+    (0 < split < T && view(ids, 1:split) == ids_hist) || (split = 0)
     room = st.ctx - T - 1 - st.spec_slack
     room >= 1 || return respond_json(http, 400,
         (; error = (; message = "prompt is $T tokens; context is $(st.ctx)")))
@@ -208,7 +235,7 @@ function handle_chat(http, st)
                     1, min(st.max_new, room))
 
     out = Channel{Any}(64)
-    put!(st.jobs, Job(reshape(Int32.(ids), :, 1), max_new, out))
+    put!(st.jobs, Job(reshape(Int32.(ids), :, 1), split, max_new, out))
     id = "chatcmpl-" * string(st.counter[] += 1)
     created = round(Int, time())
 
