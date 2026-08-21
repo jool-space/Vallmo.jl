@@ -27,7 +27,10 @@ vallmo — Qwen3.5 on the jool stack: server and chat client
 
   vallmo serve [--model HF_MODEL_DIR|model.gguf] [--tokenizer tokenizer.json]
                [--host 127.0.0.1] [--port 8080] [--ctx 4096] [--max-new 2048]
+               [--draft DFLASH_DIR] [--spec-t 8] [--reasoning auto|xhigh|low|off]
       /v1/chat/completions over captured decode with prefix caching.
+      --draft enables DFlash speculative decoding (exact, just faster);
+      quantized checkpoints (NVFP4/FP8 compressed-tensors) load natively.
 
   vallmo help
 """

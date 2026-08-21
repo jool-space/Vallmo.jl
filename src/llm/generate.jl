@@ -146,10 +146,16 @@ poll(gen::Generation, lo::Int, hi::Int) = Array(@view gen.tokens_out[lo:hi, :])
 # written up to; one small device→host copy.
 committed(gen::Generation) = Array(gen.step) .- Int32(1)
 
+# `eos` is a single id or a collection of them (Qwen3.8 stops on either
+# <|im_end|> or <|endoftext|>); normalized to a tuple for the poll check.
+eos_ids(eos) = eos === nothing ? nothing :
+               eos isa Integer ? (Int32(eos),) : Tuple(Int32.(collect(eos)))
+
 function _run!(model, gen::Generation, ids;
     max_new_tokens, launch_step!::F, eos, poll_every, on_tokens,
     prefill_offset::Int = 0, on_prefilled = nothing,
 ) where {F}
+    eos = eos_ids(eos)
     reset!(gen)
     prefill_s = CUDACore.@elapsed begin
         prefill!(model, gen, ids; offset = prefill_offset)
@@ -168,7 +174,7 @@ function _run!(model, gen::Generation, ids;
         if n - polled >= poll_every || n == max_new_tokens
             chunk = poll(gen, polled + 1, n)
             isnothing(on_tokens) || on_tokens(chunk)
-            isnothing(eos) || (stop = any(==(Int32(eos)), chunk))
+            isnothing(eos) || (stop = any(in(eos), chunk))
             polled = n
         end
     end
@@ -264,6 +270,7 @@ function _run_spec!(model, gen::Generation, ids;
 ) where {F}
     max_new_tokens <= gen.max_new || throw(ArgumentError(
         "max_new_tokens = $max_new_tokens exceeds this Generation's $(gen.max_new)"))
+    eos = eos_ids(eos)
     reset!(gen)
     prefill_s = CUDACore.@elapsed begin
         prefill!(model, gen, ids; offset = prefill_offset)
@@ -284,7 +291,7 @@ function _run_spec!(model, gen::Generation, ids;
             if hi > polled
                 chunk = poll(gen, polled + 1, hi)
                 isnothing(on_tokens) || on_tokens(chunk)
-                isnothing(eos) || (stop = any(==(Int32(eos)), chunk))
+                isnothing(eos) || (stop = any(in(eos), chunk))
                 polled = hi
             end
         end

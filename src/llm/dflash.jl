@@ -294,16 +294,20 @@ end
 
 # ── the generate entry points ────────────────────────────────────────────────
 
+# A caller's on_prefilled (the server's prefix-cache snapshot) composes
+# after the draft seeding rather than being shadowed by it.
 function generate_dflash!(m::Qwen35, d::DFlashDraft, gen, ids;
-                          prefill_offset::Int = 0, kws...)
+                          prefill_offset::Int = 0, on_prefilled = nothing, kws...)
     generate_spec!(m, gen, ids; kws..., prefill_offset,
         draft! = g -> draft!(d, m, g),
-        on_prefilled = () -> seed!(d, m, gen; offset = prefill_offset))
+        on_prefilled = () -> (seed!(d, m, gen; offset = prefill_offset);
+                              isnothing(on_prefilled) || on_prefilled()))
 end
 
 function generate_dflash_captured!(m::Qwen35, d::DFlashDraft, gen, ids;
-                                   prefill_offset::Int = 0, kws...)
+                                   prefill_offset::Int = 0, on_prefilled = nothing, kws...)
     generate_spec_captured!(m, gen, ids; kws..., prefill_offset,
         draft! = g -> draft!(d, m, g),
-        on_prefilled = () -> seed!(d, m, gen; offset = prefill_offset))
+        on_prefilled = () -> (seed!(d, m, gen; offset = prefill_offset);
+                              isnothing(on_prefilled) || on_prefilled()))
 end

@@ -28,17 +28,61 @@ strip_think(s) = replace(s, r"<think>.*?</think>\s*"s => "")
 # enable_think=false prefills an empty think block after the assistant
 # header — the model sees thinking as already over and answers directly
 # (the same trick the official template's enable_thinking=false uses).
-function render_chat(messages; enable_think::Bool=true)
+#
+# `system_extra` is the reasoning-effort instruction Qwen3.8's official
+# template injects: prefixed onto a leading system message if the request
+# has one, emitted as its own system block otherwise.
+function render_chat(messages; enable_think::Bool=true, system_extra=nothing)
     io = IOBuffer()
-    for m in messages
+    injected = system_extra === nothing
+    for (i, m) in enumerate(messages)
         role = m["role"]
         text = content_text(m["content"])
         role == "assistant" && (text = strip_think(text))
+        if !injected
+            if i == 1 && role in ("system", "developer")
+                role, text = "system", system_extra * "\n\n" * text
+            else
+                print(io, "<|im_start|>system\n", system_extra, "<|im_end|>\n")
+            end
+            injected = true
+        end
         print(io, "<|im_start|>", role, "\n", text, "<|im_end|>\n")
     end
+    injected || print(io, "<|im_start|>system\n", system_extra, "<|im_end|>\n")
     print(io, "<|im_start|>assistant\n")
     enable_think || print(io, "<think>\n\n</think>\n\n")
     return String(take!(io))
+end
+
+# The official Qwen3.8 template's reasoning-effort lines ("medium" sets
+# no instruction there, so it maps to nothing, like "off").
+const REASONING_INSTRUCTIONS = Dict(
+    "xhigh" => "Reasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.",
+    "low"   => "Reasoning effort is set to low. Keep your thinking brief and focused, moving directly to the conclusion without unnecessary elaboration.",
+)
+
+# --reasoning auto: inject the xhigh default iff the checkpoint's own chat
+# template speaks reasoning_effort (Qwen3.8 does, Qwen3.5 doesn't).
+function resolve_reasoning(mode, model_path)
+    if mode == "auto"
+        tpl = joinpath(isfile(model_path) ? dirname(model_path) : model_path,
+                       "chat_template.jinja")
+        return isfile(tpl) && occursin("reasoning_effort", read(tpl, String)) ?
+            REASONING_INSTRUCTIONS["xhigh"] : nothing
+    end
+    return get(REASONING_INSTRUCTIONS, mode, nothing)
+end
+
+# Stop ids: generation_config.json's eos list (Qwen3.8: [im_end, endoftext])
+# when present, else the model's config eos. 1-based.
+function resolve_eos(model_path, model)
+    gc = joinpath(isfile(model_path) ? dirname(model_path) : model_path,
+                  "generation_config.json")
+    isfile(gc) || return (model.eos,)
+    ids = get(JSON.parsefile(gc), "eos_token_id", nothing)
+    ids === nothing && return (model.eos,)
+    return Tuple(Int32.(ids isa Vector ? ids : [ids]) .+ Int32(1))
 end
 
 # ── the GPU worker ───────────────────────────────────────────────────────────
@@ -53,7 +97,7 @@ end
 # byte-suffix beyond what was already sent — append-only for byte-level BPE,
 # except a trailing replacement char (a token split mid-UTF-8), which is
 # withheld until its partner token lands.
-function serve_worker(model, gen, tok, session, jobs)
+function serve_worker(model, gencall, eos, tok, jobs)
     # Prefix cache, one conversation slot: `snap` is the recurrent state
     # right after prefilling `cached` (think-blocks are stripped from
     # history by the template, so the *generated* sequence is never a
@@ -103,14 +147,13 @@ function serve_worker(model, gen, tok, session, jobs)
             on_tokens = function (chunk)
                 hit_eos && return
                 for t in vec(chunk)
-                    t == model.eos && (hit_eos = true; break)
+                    t in eos && (hit_eos = true; break)
                     push!(acc, t)
                 end
                 emit!()
             end
-            out = generate_captured!(model, gen, ids; session, on_tokens,
-                max_new_tokens = job.max_new, eos = model.eos,
-                prefill_offset = Tc, on_prefilled)
+            out = gencall(ids; on_tokens, max_new_tokens = job.max_new,
+                          prefill_offset = Tc, on_prefilled)
             Tc > 0 && @info "prefix cache: reused $Tc tokens, prefilled $(size(ids, 1))"
             emit!()                                    # flush a withheld tail
             put!(job.out, (:done, (;
@@ -146,11 +189,11 @@ end
 
 function handle_chat(http, st)
     body = JSON.parse(String(read(http)))
-    prompt = render_chat(body["messages"];
+    prompt = render_chat(body["messages"]; st.system_extra,
                          enable_think = get(body, "enable_thinking", true) === true)
     ids = Bop.encode(st.tok, prompt).ids .+ 1            # 0-based → 1-based
     T = length(ids)
-    room = st.ctx - T - 1
+    room = st.ctx - T - 1 - st.spec_slack
     room >= 1 || return respond_json(http, 400,
         (; error = (; message = "prompt is $T tokens; context is $(st.ctx)")))
     req_max = get(body, "max_tokens", nothing)
@@ -194,7 +237,8 @@ function handle_chat(http, st)
             kind === :done && begin
                 finish, completion_tokens = payload.finish, payload.completion_tokens
                 vallmo = (; payload.reused, prefill_s = payload.timing.prefill_s,
-                    tok_s = payload.timing.tok_s)
+                    tok_s = payload.timing.tok_s,
+                    tokens_per_round = get(payload.timing, :tokens_per_round, nothing))
             end
             kind === :error && return respond_json(http, 500,
                 (; error = (; message = payload)))
@@ -234,7 +278,8 @@ function parse_args(args)
     cfg = Dict("--model" => joinpath(pkgdir(Vallmo), "models", "Qwen3.5-4B"),
                "--host" => "127.0.0.1", "--port" => "8080",
                "--ctx" => "4096", "--max-new" => "2048",
-               "--tokenizer" => "")
+               "--tokenizer" => "", "--draft" => "", "--spec-t" => "8",
+               "--reasoning" => "auto")
     for i in 1:2:length(args)
         haskey(cfg, args[i]) || error("unknown flag $(args[i]); knows $(keys(cfg))")
         cfg[args[i]] = args[i+1]
@@ -243,7 +288,11 @@ function parse_args(args)
         port = parse(Int, cfg["--port"]), ctx = parse(Int, cfg["--ctx"]),
         max_new = parse(Int, cfg["--max-new"]),
         tokenizer = isempty(cfg["--tokenizer"]) ? nothing :
-                    abspath(expanduser(cfg["--tokenizer"])))
+                    abspath(expanduser(cfg["--tokenizer"])),
+        draft_path = isempty(cfg["--draft"]) ? nothing :
+                     abspath(expanduser(cfg["--draft"])),
+        spec_t = parse(Int, cfg["--spec-t"]),
+        reasoning = cfg["--reasoning"])
 end
 
 # Resolution order: --tokenizer flag, then tokenizer.json in the
@@ -262,18 +311,49 @@ end
     serve(args)
 
 Run the server; `args` are the CLI flags: `--model`, `--tokenizer`,
-`--host`, `--port`, `--ctx`, `--max-new`.
+`--host`, `--port`, `--ctx`, `--max-new`, and speculative decoding via
+`--draft DFLASH_DIR` (block size `--spec-t`, default 8). `--reasoning`
+(auto|xhigh|low|off) controls the Qwen3.8 reasoning-effort system line;
+auto injects xhigh iff the checkpoint's chat template knows the knob.
 """
 function serve(args::AbstractVector{<:AbstractString})
     cfg = parse_args(args)
     @info "loading tokenizer…"
     tok = load_tokenizer(cfg.model_path, cfg.tokenizer)
-    @info "loading model…" cfg.model_path cfg.ctx
-    t = @elapsed model = qwen35(cfg.model_path; Ctx = cfg.ctx, B = 1)
+
+    # A DFlash draft with a sliding window bounds the context: masking
+    # beyond window+1 is unimplemented, so clamp rather than fault later.
+    ctx = cfg.ctx
+    if cfg.draft_path !== nothing
+        win = get(JSON.parsefile(joinpath(cfg.draft_path, "config.json")),
+                  "sliding_window", nothing)
+        if win !== nothing && ctx > win + 1
+            @warn "clamping --ctx to the draft's sliding window" ctx = win + 1
+            ctx = win + 1
+        end
+    end
+
+    @info "loading model…" cfg.model_path ctx
+    t = @elapsed model = qwen35(cfg.model_path; Ctx = ctx, B = 1)
     @info "model loaded" seconds = round(t; digits = 1)
 
-    gen = Generation(1, cfg.max_new)
     session = CaptureSession()
+    eos = resolve_eos(cfg.model_path, model)
+    system_extra = resolve_reasoning(cfg.reasoning, cfg.model_path)
+    system_extra === nothing || @info "reasoning instruction active" cfg.reasoning
+    if cfg.draft_path === nothing
+        gen = Generation(1, cfg.max_new)
+        spec_slack = 0
+        gencall = (ids; kws...) ->
+            generate_captured!(model, gen, ids; session, eos, kws...)
+    else
+        gen = Generation(1, cfg.max_new; T = cfg.spec_t)
+        spec_slack = cfg.spec_t                 # the noise block writes T ahead
+        @info "loading draft…" cfg.draft_path cfg.spec_t
+        draft = dflash(cfg.draft_path, model, gen)
+        gencall = (ids; kws...) ->
+            generate_dflash_captured!(model, draft, gen, ids; session, eos, kws...)
+    end
 
     # Warm before listening: the first generation ever pays the cuTile
     # prefill-kernel compiles (one per shape/divisibility class), the
@@ -284,20 +364,19 @@ function serve(args::AbstractVector{<:AbstractString})
     # only its own prefill and replays the graph.
     @info "warming up (kernel compiles, plan sieve, graph capture)…"
     wids(T) = CUDACore.CuMatrix{Int32}(fill(Int32(5), T, 1))
+    warm_new = cfg.draft_path === nothing ? 4 : 2cfg.spec_t + 2   # past warmup rounds into replay
     t = @elapsed begin
         for T in (17, 18, 20, 24, 32)
             Vallmo.reset!(model)
-            generate_captured!(model, gen, wids(T); session,
-                max_new_tokens = 4, warmup = 3)
+            gencall(wids(T); max_new_tokens = warm_new)
         end
         snap = Ref{Any}(nothing)
         Vallmo.reset!(model)
-        generate_captured!(model, gen, wids(17); session, max_new_tokens = 4,
+        gencall(wids(17); max_new_tokens = warm_new,
             on_prefilled = () -> (snap[] = Vallmo.snapshot(model)))
         for Ts in (19, 20, 22, 26, 31)          # suffix classes, offset 17
             Vallmo.restore!(model, snap[])
-            generate_captured!(model, gen, wids(Ts); session,
-                max_new_tokens = 4, prefill_offset = 17)
+            gencall(wids(Ts); max_new_tokens = warm_new, prefill_offset = 17)
         end
         Vallmo.reset!(model)
         CUDACore.synchronize()
@@ -305,10 +384,11 @@ function serve(args::AbstractVector{<:AbstractString})
     @info "warm" seconds = round(t; digits = 1)
 
     jobs = Channel{Job}(16)
-    st = (; tok, jobs, cfg.ctx, cfg.max_new, counter = Ref(0),
+    st = (; tok, jobs, ctx, cfg.max_new, spec_slack, system_extra,
+        counter = Ref(0),
         model_id = replace(basename(cfg.model_path), r"\.gguf$" => ""),
         created = round(Int, time()))
-    errormonitor(@async serve_worker(model, gen, tok, session, jobs))
+    errormonitor(@async serve_worker(model, gencall, eos, tok, jobs))
 
     @info "serving" cfg.host cfg.port
     # Ctrl+C: threaded SIGINT delivery is unsafe in 1.12 — the
