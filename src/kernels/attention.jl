@@ -15,6 +15,7 @@ function mha_fwd(
     V::TileArray4,
     O::TileArray4,
     k_lengths::Optional{TileVector{Int32}},
+    k_starts::Optional{TileVector{Int32}},   # 0-based: keys < k_start are invisible
     q_lengths::Optional{TileVector{Int32}},
     qk_scale::Float32,
     H::Int,
@@ -35,6 +36,12 @@ function mha_fwd(
     k_len = isnothing(k_lengths) ? size(K, 2) : k_lengths[b]
     off = Int32(k_len) - Int32(q_len)   # queries are the suffix of keys
 
+    # Sliding-window lower bound (uniform across queries — the reference
+    # rotates its ctx cache, so every query sees the same trailing set).
+    # Tiles fully below it are skipped; the boundary tile is masked.
+    k_start = isnothing(k_starts) ? Int32(0) : k_starts[b]
+    lo_tile = fld(k_start, TILE_N)                    # 0-based skipped tiles
+
     offs_m = (i - 1i32) * TILE_M .+ ct.arange(TILE_M) .- 1i32 .+ off
     offs_n_tile = ct.arange(TILE_N) .- 1i32
 
@@ -54,15 +61,15 @@ function mha_fwd(
         kv_tiles = cld(k_len, TILE_N)
     end
 
-    for j in 1i32:kv_tiles
+    for j in (lo_tile + 1i32):kv_tiles
         k = ct.load(K, (1, j, hₖ, b), (Dk, TILE_N); padding_mode, latency=2)
 
         s = muladd((k)ᵀ → Tc, q → Tc, zeros(Float32, (TILE_N, TILE_M)))
         s = s * qk_scale * inv(log(2f0))
 
-        if j > mask_start
+        if j > mask_start || j == lo_tile + 1i32
             offs_n = (j - 1i32) * TILE_N .+ offs_n_tile
-            mask = offs_n .< k_len
+            mask = (offs_n .< k_len) .& (offs_n .>= k_start)
             CAUSAL && (mask = mask .& (offs_n .<= (offs_m)ᵀ))
             s = ifelse.(mask, s, -Inf32)
         end
@@ -94,6 +101,7 @@ function attention!(
     (; O), Q, K, V;
     causal = false,
     k_lengths = nothing,
+    k_starts = nothing,
     q_lengths = nothing,
     tensorcore = tensorcore_type(eltype(Q)),
     TILE_M = 64,
@@ -105,6 +113,7 @@ function attention!(
         V => (Dv, Lk, Hk, B)
         O => (Dv, L, H, B)
         k_lengths => (B,)
+        k_starts => (B,)
         q_lengths => (B,)
     end
     iszero(H % Hk) ||
@@ -115,7 +124,7 @@ function attention!(
 
     @cutile(blocks=(cld(L, TILE_M), H * B),
         mha_fwd(
-            Q, K, V, O, k_lengths, q_lengths,
+            Q, K, V, O, k_lengths, k_starts, q_lengths,
             qk_scale, H,
             tensorcore,
             Constant(Dk),

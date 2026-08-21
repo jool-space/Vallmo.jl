@@ -26,10 +26,12 @@
 # prompt token's tap in tapX column 1 while seeding columns 1..P−1 eagerly —
 # the captured append then completes the context, no special case.
 #
-# Layer flavors (config layer_types): "sliding_attention" layers are causal
-# (window 4096 — unimplemented, so Ctx must stay ≤ window+1, asserted at
-# load); the "full_attention" layer is fully bidirectional (causal = false),
-# queries see the whole context AND the whole block.
+# Layer flavors (config layer_types): "sliding_attention" layers are causal;
+# the "full_attention" layer is fully bidirectional (causal = false), queries
+# see the whole context AND the whole block. Once the context outgrows the
+# sliding window, a per-round k_starts lower bound hides keys older than the
+# trailing window−1 ctx entries (matching the reference's rotating cache) —
+# the cache itself stays absolute-position.
 #
 # Draft-specific conventions vs the target: classic Qwen3 norms (plain w·x̂,
 # offset = 0 — the target's are zero-centered, offset = 1), full rope
@@ -70,12 +72,16 @@ function dflash(cj::AbstractDict, st::AbstractDict, target::Qwen35, gen)
         inter = Int(cj["intermediate_size"]),
         mask_id = Int32(dc["mask_token_id"] + 1),
         Gsz = Int(get(dc, "conv_group_size", 0)),
+        # Sliding window: the reference keeps a rotating ctx cache of
+        # window−1 entries, so visibility is "the block + the trailing
+        # window−1 ctx keys" — reproduced here by a per-round k_starts
+        # lower bound on the absolute-position cache (only needed once
+        # the context can actually outgrow the window).
+        window = Int(get(cj, "sliding_window", typemax(Int))),
         Ctx, B, T,
     )
     cfg.D == target.cfg.D || error("draft hidden $(cfg.D) ≠ target $(target.cfg.D)")
-    window = Int(get(cj, "sliding_window", typemax(Int)))
-    Ctx <= window + 1 || error(
-        "sliding-window masking is unimplemented; Ctx $Ctx > window $window")
+    cfg.window > T || error("draft window $(cfg.window) must exceed block size $T")
     tap_layers = Int.(dc["target_layer_ids"]) .+ 1       # HF 0-based → ours
     v2 = haskey(dc, "selector_rank")                     # DFlash2: convs + selector
     causal_global = get(cj, "is_causal", nothing)        # global override (DFlash2)
@@ -182,6 +188,11 @@ function draft!(d::DFlashDraft, m::Qwen35, gen)
     reshape(posN, T, B) .= Int32.(0:T-1) .+ transpose(gen.positions)
     klen = alloc(Int32, B)
     klen .= gen.positions .+ Int32(T - 1)
+    kstart = nothing
+    if d.cfg.Ctx - 1 > d.cfg.window          # context can outgrow the window
+        kstart = alloc(Int32, B)             # 0-based count of hidden keys
+        kstart .= max.(klen .- Int32(T + d.cfg.window - 1), Int32(0))
+    end
 
     # 3. the NAR forward. DFlash2 sandwiches attention and MLP between the
     # two phases of a grouped dynamic conv: prepare convolves the normed
@@ -214,7 +225,7 @@ function draft!(d::DFlashDraft, m::Qwen35, gen)
             qT .= PermutedDimsArray(reshape(q, (Dh, Hq, T, B)), (1, 3, 2, 4))
             O = alloc(BFloat16, Dh, T, Hq, B)
             attention!((; O), qT, l.K_cache, l.V_cache;
-                causal = l.causal, k_lengths = klen)
+                causal = l.causal, k_lengths = klen, k_starts = kstart)
             Ot = alloc(BFloat16, Dh, Hq, T, B)
             Ot .= PermutedDimsArray(O, (1, 3, 2, 4))
             linear!(h, reshape(Ot, :, N), l.Wo)

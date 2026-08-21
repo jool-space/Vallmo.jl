@@ -157,6 +157,11 @@ function serve_worker(model, gencall, eos, tok, jobs)
             Tc > 0 ?
                 @info("prefix cache: reused $Tc tokens, prefilled $(size(ids, 1))") :
                 @info("prefix cache: miss (rollback or new conversation), prefilled $(size(ids, 1))")
+            tpr = get(out.timing, :tokens_per_round, nothing)
+            @info string("generated ", length(acc), " tokens @ ",
+                round(out.timing.tok_s; digits = 1), " tok/s decode",
+                tpr === nothing ? "" : string(" (", round(tpr; digits = 2), " tok/round)"),
+                hit_eos ? "" : " [length-capped]")
             emit!()                                    # flush a withheld tail
             put!(job.out, (:done, (;
                 finish = hit_eos ? "stop" : "length",
@@ -279,7 +284,7 @@ end
 function parse_args(args)
     cfg = Dict("--model" => joinpath(pkgdir(Vallmo), "models", "Qwen3.5-4B"),
                "--host" => "127.0.0.1", "--port" => "8080",
-               "--ctx" => "4096", "--max-new" => "2048",
+               "--ctx" => "8192", "--max-new" => "4096",
                "--tokenizer" => "", "--draft" => "", "--spec-t" => "8",
                "--reasoning" => "auto")
     for i in 1:2:length(args)
@@ -323,18 +328,7 @@ function serve(args::AbstractVector{<:AbstractString})
     @info "loading tokenizer…"
     tok = load_tokenizer(cfg.model_path, cfg.tokenizer)
 
-    # A DFlash draft with a sliding window bounds the context: masking
-    # beyond window+1 is unimplemented, so clamp rather than fault later.
     ctx = cfg.ctx
-    if cfg.draft_path !== nothing
-        win = get(JSON.parsefile(joinpath(cfg.draft_path, "config.json")),
-                  "sliding_window", nothing)
-        if win !== nothing && ctx > win + 1
-            @warn "clamping --ctx to the draft's sliding window" ctx = win + 1
-            ctx = win + 1
-        end
-    end
-
     @info "loading model…" cfg.model_path ctx
     t = @elapsed model = qwen35(cfg.model_path; Ctx = ctx, B = 1)
     @info "model loaded" seconds = round(t; digits = 1)

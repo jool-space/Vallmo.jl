@@ -144,3 +144,33 @@ end
     @test rc.tokens == ref.tokens
     mq.tap[] = nothing
 end
+
+# The draft's sliding window is a k_starts lower bound in mha_fwd — the one
+# engine feature the AR-oracle tests cannot see (draft quality never affects
+# output). So it gets a direct kernel test against naive attention.
+@testset "attention sliding-window lower bound" begin
+    Dk = Dv = 32; L = 8; Lk = 200; H = 4; Hk = 2; B = 2
+    rng = MersenneTwister(3)
+    Qh = BFloat16.(randn(rng, Float32, Dk, L, H, B) .* 0.3f0)
+    Kh = BFloat16.(randn(rng, Float32, Dk, Lk, Hk, B) .* 0.3f0)
+    Vh = BFloat16.(randn(rng, Float32, Dk, Lk, Hk, B) .* 0.3f0)
+    klen = Int32[150, 199]
+    kstart = Int32[0, 130]                  # b=1 unwindowed, b=2 deep window
+    Q, K, V = CuArray(Qh), CuArray(Kh), CuArray(Vh)
+    for causal in (false, true)
+        O = CUDACore.zeros(BFloat16, Dv, L, H, B)
+        Vallmo.attention!((; O), Q, K, V; causal,
+            k_lengths = CuVector(klen), k_starts = CuVector(kstart))
+        Oh = Float32.(Array(O))
+        for b in 1:B, h in 1:H, qi in 1:L
+            hk = cld(h, H ÷ Hk)
+            off = klen[b] - L
+            vis = [j for j in 1:klen[b] if j > kstart[b] && (!causal || j <= off + qi)]
+            s = [sum(Float32.(Qh[:, qi, h, b]) .* Float32.(Kh[:, j, hk, b])) /
+                 sqrt(Float32(Dk)) for j in vis]
+            p = exp.(s .- maximum(s)); p ./= sum(p)
+            o = sum(p[t] .* Float32.(Vh[:, vis[t], hk, b]) for t in eachindex(vis))
+            @test isapprox(Oh[:, qi, h, b], o; atol = 5e-2)
+        end
+    end
+end
