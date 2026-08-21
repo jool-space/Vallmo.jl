@@ -206,3 +206,19 @@ function gemv!(y, x, W::QuantWeight; TILE_M = quant_tile_m(size(y, 1)), kws...)
     end
     return y
 end
+
+"""
+    fp8_at_load(w) -> FP8Weight
+
+Quantize a host BF16/F32 weight matrix `(K, M)` to per-channel FP8 at
+load: `s[m] = amax(column m)/448`, values saturated into E4M3 (which has
+no Inf — overflow would be NaN). Near-lossless for W8A16; used for the
+BF16 DFlash draft, whose read it halves.
+"""
+function fp8_at_load(w)
+    W = Float32.(w)
+    s = vec(maximum(abs, W; dims = 1)) ./ 448f0
+    s .= max.(s, 1f-20)
+    w8 = Float8_E4M3FN.(clamp.(W ./ s', -448f0, 448f0))
+    return FP8Weight(CuArray(w8), CuArray(s))
+end

@@ -57,7 +57,7 @@ function dflash(dir::AbstractString, target::Qwen35, gen; kws...)
     return dflash(cj, st, target, gen; kws...)
 end
 
-function dflash(cj::AbstractDict, st::AbstractDict, target::Qwen35, gen)
+function dflash(cj::AbstractDict, st::AbstractDict, target::Qwen35, gen; fp8::Bool = true)
     dc = cj["dflash_config"]
     (; Ctx, B) = target.cfg
     T = gen.T
@@ -85,8 +85,13 @@ function dflash(cj::AbstractDict, st::AbstractDict, target::Qwen35, gen)
     tap_layers = Int.(dc["target_layer_ids"]) .+ 1       # HF 0-based → ours
     v2 = haskey(dc, "selector_rank")                     # DFlash2: convs + selector
     causal_global = get(cj, "is_causal", nothing)        # global override (DFlash2)
+
+    # The draft ships BF16, but per-channel FP8 at load is near-lossless
+    # for W8A16 — halves the draft's read (~18.5 → ~9 ms/round on the 27B).
+    # A slightly perturbed draft can only move acceptance, never output.
+    proj8(w) = fp8 ? fp8_at_load(w) : cu(w)
     gconv(cw) = (; base = cu(cw.base_kernel),            # (D, K_conv, 2)
-                   Wkp = cu(cw.kernel_projection.weight))
+                   Wkp = proj8(cw.kernel_projection.weight))
 
     GC.@preserve st begin
         w = tree(st)
@@ -95,15 +100,16 @@ function dflash(cj::AbstractDict, st::AbstractDict, target::Qwen35, gen)
             (;
                 norm1 = cu(lw.input_layernorm.weight),
                 norm2 = cu(lw.post_attention_layernorm.weight),
-                Wq  = cu(sa.q_proj.weight),
-                Wkv = cu(hcat(sa.k_proj.weight, sa.v_proj.weight)),
-                Wo  = cu(sa.o_proj.weight),
+                Wq  = proj8(sa.q_proj.weight),
+                Wkv = proj8(hcat(sa.k_proj.weight, sa.v_proj.weight)),
+                Wo  = proj8(sa.o_proj.weight),
                 qw = cu(sa.q_norm.weight), kw = cu(sa.k_norm.weight),
                 K_cache = CUDACore.zeros(BFloat16, cfg.Dh, Ctx, cfg.Hkv, B),
                 V_cache = CUDACore.zeros(BFloat16, cfg.Dh, Ctx, cfg.Hkv, B),
                 causal = something(causal_global,
                                    String(cj["layer_types"][i]) == "sliding_attention"),
-                mlp = mlp_parts(lw.mlp),
+                mlp = (; Wgu = proj8(hcat(lw.mlp.gate_proj.weight, lw.mlp.up_proj.weight)),
+                         Wd = proj8(lw.mlp.down_proj.weight)),
                 aconv = v2 ? gconv(lw.attention_conv) : nothing,
                 mconv = v2 ? gconv(lw.mlp_conv) : nothing,
             )
@@ -115,7 +121,7 @@ function dflash(cj::AbstractDict, st::AbstractDict, target::Qwen35, gen)
             succ_cb = cu(w.candidate_selector.successor_codebook),
             K = Int(dc["selector_top_k"]), R = Int(dc["selector_rank"]),
         ) : nothing
-        d = DFlashDraft(cfg, cu(w.fc.weight), cu(w.hidden_norm.weight),
+        d = DFlashDraft(cfg, proj8(w.fc.weight), cu(w.hidden_norm.weight),
                         cu(w.norm.weight), rope_tables(cfg), layers, tapX, sel)
     end
     target.tap[] = (; layers = tap_layers, X = tapX, prefill = Ref{Any}(nothing))
