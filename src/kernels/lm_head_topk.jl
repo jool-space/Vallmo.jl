@@ -28,6 +28,7 @@
 function lm_head_argmax_split_fwd(
     X::TileMatrix,
     W::TileMatrix,
+    S::Optional{TileVector{Float32}},   # per-vocab-column scale (FP8 head)
     LocalMax::TileMatrix{Float32},
     LocalIdx::TileMatrix{Int32},
     Tc::Type,
@@ -40,11 +41,20 @@ function lm_head_argmax_split_fwd(
     N = size(W, 2)
     num_k = ct.num_tiles(W, 1, (TILE_K, TILE_N))
 
-    acc = zeros(Float32, (TILE_N, B))
+    # B rides in the tile padded to a fixed B_P = 32: mid-size batch tiles
+    # (8, 16) hit a pathological MMA lowering (~7 GB/s vs ~225 at 1 or 32 —
+    # the same cliff the GEMV's fixed N_P dodges). Padded columns compute
+    # garbage maxima that the store's boundary mask drops.
+    B_P = 32
+    acc = zeros(Float32, (TILE_N, B_P))
     for i in 1i32:num_k
-        x = ct.load(X, (i, 1), (TILE_K, B); padding_mode)
+        x = ct.load(X, (i, 1), (TILE_K, B_P); padding_mode)
         w = ct.load(W, (i, pid), (TILE_K, TILE_N); padding_mode, latency=2)
         acc = muladd((w)ᵀ → Tc, x → Tc, acc)
+    end
+    if !isnothing(S)
+        s = ct.load(S, (pid,), (TILE_N,); padding_mode)
+        acc = acc .* reshape(s, (TILE_N, 1))
     end
 
     # 0-based vocab ids, converted to 1-based only at the store — the same
@@ -59,8 +69,8 @@ function lm_head_argmax_split_fwd(
     is_max = acc .== local_max
     local_idx = minimum(ifelse.(is_max, ids0, Int32(N)), dims=1) .+ 1i32
 
-    ct.store(LocalMax, (pid, 1), reshape(local_max, (1, B)))
-    ct.store(LocalIdx, (pid, 1), reshape(local_idx, (1, B)))
+    ct.store(LocalMax, (pid, 1), reshape(local_max, (1, B_P)))
+    ct.store(LocalIdx, (pid, 1), reshape(local_idx, (1, B_P)))
 
     return
 end
@@ -122,10 +132,11 @@ function lm_head_argmax!(
     scratch = alloc(space, Pol.scratch(lm_head_argmax!, X, W; TILE_N)),
 )
     (; LocalMax, LocalIdx) = scratch
+    Wm, S = W isa FP8Weight ? (W.W, W.s) : (W, nothing)
 
     @sizes begin
         X => (K, B)
-        W => (K, N)
+        Wm => (K, N)
         Result => (B,)
         LocalMax => (num_tiles, B)
         LocalIdx => (num_tiles, B)
@@ -134,7 +145,7 @@ function lm_head_argmax!(
     @assert num_tiles == cld(N, TILE_N)
     @cutile(blocks=num_tiles,
         lm_head_argmax_split_fwd(
-            X, W, LocalMax, LocalIdx,
+            X, Wm, S, LocalMax, LocalIdx,
             tensorcore,
             Constant(B),
             Constant(TILE_N),
@@ -155,9 +166,10 @@ Pol.outputs(::typeof(lm_head_argmax!), X, W; kwargs...) =
     (; Result = Undef(Int32, (size(X, 2),)))
 
 function Pol.scratch(::typeof(lm_head_argmax!), X, W; TILE_N)
+    Wm = W isa FP8Weight ? W.W : W
     @sizes begin
-        X => (K, B)
-        W => (K, N)
+        X  => (K, B)
+        Wm => (K, N)
     end
     num_tiles = cld(N, TILE_N)
     return (;

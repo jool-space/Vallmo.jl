@@ -115,3 +115,32 @@ end
         end
     end
 end
+
+@testset "engine on a quantized tiny model" begin
+    B, max_new, T = 2, 40, 8
+    qcj, qst = tiny_quantized_checkpoint()
+    mq = Vallmo.qwen35(qcj, qst; Ctx = 256, B)
+    prompts = (Int32[5, 17, 3, 99, 42, 7, 8, 1], Int32[200, 201, 202, 9, 10, 11, 12, 13])
+    ids = CuMatrix{Int32}(reduce(hcat, prompts))
+
+    # the quantized model is a different target — its own AR is the oracle
+    gen = Vallmo.Generation(B, max_new)
+    Vallmo.reset!(mq)
+    ref = Vallmo.generate!(mq, gen, ids; max_new_tokens = max_new)
+    @test length(unique(ref.tokens[:, 1])) > 10
+
+    Vallmo.reset!(mq)
+    cap = Vallmo.generate_captured!(mq, gen, ids; max_new_tokens = max_new)
+    @test cap.tokens == ref.tokens
+
+    sgen = Vallmo.Generation(B, max_new; T)
+    dcj, dst = tiny_dflash2_checkpoint()
+    dq = Vallmo.dflash(dcj, dst, mq, sgen)
+    Vallmo.reset!(mq)
+    r = Vallmo.generate_dflash!(mq, dq, sgen, ids; max_new_tokens = max_new)
+    @test r.tokens == ref.tokens
+    Vallmo.reset!(mq)
+    rc = Vallmo.generate_dflash_captured!(mq, dq, sgen, ids; max_new_tokens = max_new)
+    @test rc.tokens == ref.tokens
+    mq.tap[] = nothing
+end

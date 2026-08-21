@@ -49,6 +49,8 @@ function linear!(y, x, W)
     end
     return y
 end
+# quantized weights always take the tile kernel (it chunks large N itself)
+linear!(y, x, W::QuantWeight) = gemv!(y, x, W)
 linear(x, W) = linear!(similar(x, size(W, 2), size(x, 2)), x, W)
 
 softplus(x) = log1p(exp(x))
@@ -136,7 +138,7 @@ function qwen35(cj::AbstractDict, st::AbstractDict; Ctx::Int, B::Int,
         full = tree(st)
         w = full.model.language_model
         E = cu(w.embed_tokens.weight)                    # (D, vocab)
-        head = tied ? E : cu(full.lm_head.weight)        # untied: own tensor
+        head = tied ? E : proj(full.lm_head)             # untied: own tensor (maybe FP8)
 
         layers = map(collect(enumerate(w.layers))) do (i, lw)
             cfg.layer_types[i] == "full_attention" ?
@@ -158,9 +160,36 @@ end
 # HF Conv1d weight is (dim, 1, K) row-major → raw (K, 1, dim); we want (dim, K).
 conv_weight_matrix(w) = permutedims(dropdims(w; dims=2), (2, 1))
 
+# One projection from the checkpoint tree, in whatever precision it ships:
+# plain `weight` → dense BF16; `weight` + `weight_scale` → FP8 per-channel;
+# `weight_packed` → NVFP4 group-16 (global scale, a divisor on disk, folded
+# into the per-channel `s` as 1/gs). `proj_hcat` fuses same-scheme siblings
+# the way the dense loader hcats them — weights hcat along M, channel
+# scales concatenate, so each part keeps its own global scale.
+scheme(t) = :weight_packed in propertynames(t) ? :nvfp4 :
+            :weight_scale in propertynames(t)  ? :fp8   : :dense
+
+proj(t) = proj_hcat(t)
+function proj_hcat(ts...)
+    sch = scheme(ts[1])
+    @assert all(t -> scheme(t) === sch, ts)
+    # CuArray, not cu(): cu is opinionated about float eltypes and would
+    # promote Float8_E4M3FN to Float32 — quadrupling the bytes we quantized
+    # to save and breaking the kernel dispatch.
+    sch === :dense && return cu(reduce(hcat, [t.weight for t in ts]))
+    sch === :fp8 && return FP8Weight(
+        CuArray(reduce(hcat, [t.weight for t in ts])),
+        CuArray(reduce(vcat, [Float32.(vec(t.weight_scale)) for t in ts])))
+    return NVFP4Weight(
+        CuArray(reduce(hcat, [t.weight_packed for t in ts])),
+        CuArray(reduce(hcat, [t.weight_scale for t in ts])),
+        CuArray(reduce(vcat, [fill(1f0 / Float32(t.weight_global_scale[1]),
+                                   size(t.weight_packed, 2)) for t in ts])))
+end
+
 mlp_parts(mw) = (;
-    Wgu = cu(hcat(mw.gate_proj.weight, mw.up_proj.weight)),  # (D, 2I)
-    Wd  = cu(mw.down_proj.weight),                           # (I, D)
+    Wgu = proj_hcat(mw.gate_proj, mw.up_proj),               # (D, 2I)
+    Wd  = proj(mw.down_proj),                                # (I, D)
 )
 
 function attn_layer(lw, cfg)
@@ -169,8 +198,8 @@ function attn_layer(lw, cfg)
     return AttnLayer((;
         norm1 = cu(lw.input_layernorm.weight),
         norm2 = cu(lw.post_attention_layernorm.weight),
-        Wqkv = cu(hcat(sa.q_proj.weight, sa.k_proj.weight, sa.v_proj.weight)),
-        Wo = cu(sa.o_proj.weight),
+        Wqkv = proj_hcat(sa.q_proj, sa.k_proj, sa.v_proj),
+        Wo = proj(sa.o_proj),
         qw = cu(sa.q_norm.weight), kw = cu(sa.k_norm.weight),
         K_cache = CUDACore.zeros(BFloat16, Dh, Ctx, Hkv, B),
         V_cache = CUDACore.zeros(BFloat16, Dh, Ctx, Hkv, B),
@@ -188,9 +217,9 @@ function deltanet_layer(lw, cfg)
         norm2 = cu(lw.post_attention_layernorm.weight),
         # [qkv|z] in one GEMV — 12352 total rows don't divide by DkL, so the
         # a|b tail is its own tiny GEMV.
-        Wqz = cu(hcat(dn.in_proj_qkv.weight, dn.in_proj_z.weight)),
-        Wab = cu(hcat(dn.in_proj_a.weight, dn.in_proj_b.weight)),
-        Wout = cu(dn.out_proj.weight),
+        Wqz = proj_hcat(dn.in_proj_qkv, dn.in_proj_z),
+        Wab = cu(hcat(dn.in_proj_a.weight, dn.in_proj_b.weight)),   # never quantized
+        Wout = proj(dn.out_proj),
         conv_w = cu(conv_weight_matrix(dn.conv1d.weight)),
         conv_b = :bias in propertynames(dn.conv1d) ? cu(dn.conv1d.bias) : nothing,
         conv_state = CUDACore.zeros(BFloat16, n, convK, B),

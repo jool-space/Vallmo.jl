@@ -152,3 +152,74 @@ function tiny_dflash2_checkpoint(;
     )
     return cj, st
 end
+
+# ── quantized tiny checkpoint ────────────────────────────────────────────────
+# The tiny checkpoint pushed through the unsloth Qwen3.8-27B-NVFP4 recipe:
+# MLPs → NVFP4 (group 16, e4m3 block scales, f32 global stored as divisor),
+# attention/deltanet projections + lm_head → FP8 per-channel, everything
+# else BF16. Untied so the FP8 argmax-head path is exercised. The loader
+# sees the exact on-disk tensor names (`weight_packed` &c).
+
+using Microfloats: Float8_E4M3FN
+
+const E2M1_GRID = Float32[0, 0.5, 1, 1.5, 2, 3, 4, 6]
+function e2m1_code(v::Float32)
+    mag = argmin(abs.(E2M1_GRID .- abs(v))) - 1
+    return UInt8(mag) | (v < 0 ? 0x8 : 0x0)
+end
+e2m1_val(c::UInt8) = E2M1_GRID[(c & 0x7) + 1] * (c >= 0x8 ? -1f0 : 1f0)
+
+function quantize_fp8(w)                             # (K, M) → weight + (1, M) scale
+    W = Float32.(w)
+    s = BFloat16.(maximum(abs, W; dims = 1) ./ 448)
+    # saturate: the BF16-rounded scale can shrink, pushing |w/s| past 448 —
+    # and E4M3FN has no Inf, it wraps to NaN
+    w8 = Float8_E4M3FN.(clamp.(W ./ max.(Float32.(s), 1f-20), -448, 448))
+    return w8, s
+end
+
+function quantize_nvfp4(w)                           # (K, M) → packed, bscale, gscale
+    W = Float32.(w)
+    K, M = size(W)
+    gs = Float32(2688 / max(maximum(abs, W), 1f-20))
+    bs = Matrix{Float8_E4M3FN}(undef, K ÷ 16, M)
+    packed = Matrix{UInt8}(undef, K ÷ 2, M)
+    for j in 1:M
+        for b in 1:K÷16
+            r = (b-1)*16+1 : b*16
+            bsf = Float8_E4M3FN(maximum(abs, view(W, r, j)) * gs / 6)
+            bs[b, j] = bsf
+            d = max(Float32(bsf), 1f-20)
+            for i2 in 1:8
+                lo = e2m1_code(W[r[2i2-1], j] * gs / d)
+                hi = e2m1_code(W[r[2i2],   j] * gs / d)
+                packed[(b-1)*8 + i2, j] = lo | (hi << 4)
+            end
+        end
+    end
+    return packed, bs, Float32[gs]
+end
+
+function tiny_quantized_checkpoint(; kws...)
+    cj, st = tiny_qwen35_checkpoint(; kws...)
+    cj["tie_word_embeddings"] = false
+    cj["text_config"]["tie_word_embeddings"] = false
+    st["lm_head.weight"] = copy(st["model.language_model.embed_tokens.weight"])
+    for name in collect(keys(st))
+        if occursin(r"mlp\.(gate|up|down)_proj\.weight$", name)
+            base = name[1:end-7]                     # strip ".weight"
+            packed, bs, gs = quantize_nvfp4(st[name])
+            delete!(st, name)
+            st[base * ".weight_packed"] = packed
+            st[base * ".weight_scale"] = bs
+            st[base * ".weight_global_scale"] = gs
+        elseif occursin(r"(self_attn\.(q|k|v|o)_proj|in_proj_qkv|in_proj_z|out_proj)\.weight$", name) ||
+               name == "lm_head.weight"
+            base = name[1:end-7]
+            w8, s = quantize_fp8(st[name])
+            st[name] = w8
+            st[base * ".weight_scale"] = s
+        end
+    end
+    return cj, st
+end

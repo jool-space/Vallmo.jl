@@ -5,6 +5,8 @@ import cuTile
 import cuTile as ct
 using cuTile: Constant, TFloat32
 using CUDACore: @cuda, i32, CuArray
+using BFloat16s: BFloat16
+using Microfloats: Float8_E4M3FN, Float4_E2M1FN
 using Pol: Pol, alloc, Similar, Undef, Allocating, Arena, scratchspace,
     withspace, ambientspace
 
