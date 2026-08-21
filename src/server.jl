@@ -154,7 +154,9 @@ function serve_worker(model, gencall, eos, tok, jobs)
             end
             out = gencall(ids; on_tokens, max_new_tokens = job.max_new,
                           prefill_offset = Tc, on_prefilled)
-            Tc > 0 && @info "prefix cache: reused $Tc tokens, prefilled $(size(ids, 1))"
+            Tc > 0 ?
+                @info("prefix cache: reused $Tc tokens, prefilled $(size(ids, 1))") :
+                @info("prefix cache: miss (rollback or new conversation), prefilled $(size(ids, 1))")
             emit!()                                    # flush a withheld tail
             put!(job.out, (:done, (;
                 finish = hit_eos ? "stop" : "length",
