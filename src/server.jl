@@ -330,7 +330,12 @@ function serve(args::AbstractVector{<:AbstractString})
 
     ctx = cfg.ctx
     @info "loading model…" cfg.model_path ctx
-    t = @elapsed model = qwen35(cfg.model_path; Ctx = ctx, B = 1)
+    # The draft's seed! appends context for a whole prompt suffix in one
+    # eager pass — ~40 KB/token of arena scratch — so the arena scales
+    # with ctx (chunked seeding would bound this; until then, size for
+    # the worst case: a full-context prompt).
+    arena_bytes = max(256 << 20, 64 << 10 * ctx)
+    t = @elapsed model = qwen35(cfg.model_path; Ctx = ctx, B = 1, arena_bytes)
     @info "model loaded" seconds = round(t; digits = 1)
 
     session = CaptureSession()
