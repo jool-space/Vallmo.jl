@@ -102,7 +102,7 @@ function attention!(state, w, cfg, x, positions)
     # rounded would be another model, its division no longer the product's.
     scores = @einsum(K, eltype(K).(q), "d c h, d (g h) t -> c g h t") ./ sqrt(Float32(Dh))
     seen = axes(K, 2) .<= @rearrange(positions, "t -> 1 1 1 t")
-    scores = ifelse.(seen, scores, -Inf32)
+    scores = ifelse.(seen, scores, typemin(eltype(scores)))
     p = exp.(scores .- @reduce(maximum, scores, "c g h t -> 1 g h t"))
     p = p ./ @reduce(sum, p, "c g h t -> 1 g h t")
     o = @einsum(V, p, "d c h, c g h t -> d (g h) t") .* sigmoid.(gate)
