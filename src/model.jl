@@ -3,7 +3,7 @@
 # CPU is the reference, and it is what a compiler is handed. Shapes are
 # spelled with Einops, so each line names the axes it moves.
 #
-#     forward(weights, config, states, tokens, positions) -> (token, states)
+#     forward!(weights, config, states, tokens, positions) -> token
 #
 #   weights    the checkpoint's own tree, `tree(st).model.language_model`
 #   config     `config(cj; Ctx)` (checkpoint.jl)
@@ -14,11 +14,12 @@
 #   tokens     (T,) Int32, 1-based
 #   positions  (T,) Int32, 1-based: where in the context the tokens sit
 #
-# It returns the greedy next token after the last of `tokens` and the states
-# after them, and writes into nothing it was given. One token is a decode
-# step; T tokens from empty states are a prefill; T tokens at later positions
-# over kept states are a prefill resumed. test/model.jl holds the three to
-# each other.
+# It returns the greedy next token after the last of `tokens` and leaves in
+# `states` the states after them: the states are the one thing it writes, each
+# where it is, a cache at the tokens' positions. One token is a decode step; T
+# tokens into empty states are a prefill; T tokens at later positions into
+# kept states are a prefill resumed. test/model.jl holds the three to each
+# other.
 #
 # Axes, by the letters the patterns use: `t` tokens, `c` the cache's
 # positions, `d` a head's features, `h` heads, `g` the query heads that share
@@ -80,10 +81,10 @@ function rope(x, positions, cfg)
 end
 
 # `q_proj` gives each query head its query and then its output gate. Keys and
-# values are written into the cache at the tokens' positions, and each query
-# reads the cache up to its own position, which is causality and the cache's
-# length at once.
-function attention(w, cfg, x, state, positions)
+# values are written into the state's caches at the tokens' positions, and
+# each query reads the cache up to its own position, which is causality and
+# the cache's length at once.
+function attention!(state, w, cfg, x, positions)
     (; Dh, eps) = cfg
     qg = @rearrange(linear(w.q_proj.weight, x), "(d s h) t -> d s h t"; d = Dh, s = 2)
     q = rope(rmsnorm(qg[:, 1, :, :], w.q_norm.weight, eps), positions, cfg)
@@ -92,8 +93,7 @@ function attention(w, cfg, x, state, positions)
     k = rope(rmsnorm(k, w.k_norm.weight, eps), positions, cfg)
     v = @rearrange(linear(w.v_proj.weight, x), "(d h) t -> d h t"; d = Dh)
 
-    K = copy(state.K)
-    V = copy(state.V)
+    (; K, V) = state
     K[:, positions, :] .= @rearrange(k, "d h t -> d t h")
     V[:, positions, :] .= @rearrange(v, "d h t -> d t h")
 
@@ -106,7 +106,7 @@ function attention(w, cfg, x, state, positions)
     p = exp.(scores .- @reduce(maximum, scores, "c g h t -> 1 g h t"))
     p = p ./ @reduce(sum, p, "c g h t -> 1 g h t")
     o = @einsum(V, p, "d c h, c g h t -> d (g h) t") .* sigmoid.(gate)
-    linear(w.o_proj.weight, @rearrange(o, "d h t -> (d h) t")), (; K, V)
+    linear(w.o_proj.weight, @rearrange(o, "d h t -> (d h) t"))
 end
 
 # ── gated DeltaNet ───────────────────────────────────────────────────────────
@@ -131,16 +131,17 @@ end
 
 # `in_proj_qkv` gives the channels q | k | v, which a depthwise causal conv
 # mixes with the convK - 1 inputs before each token: the state's `conv` holds
-# the last convK inputs, the newest last. Each value head reads the key head
-# it shares with HvL ÷ HkL - 1 others.
-function deltanet(w, cfg, x, state)
+# the last convK inputs, the newest last, and is left holding the last of
+# these, as `S` is left as the delta rule leaves it. Each value head reads the
+# key head it shares with HvL ÷ HkL - 1 others.
+function deltanet!(state, w, cfg, x)
     (; DkL, HkL, DvL, HvL, convK, eps) = cfg
     T = size(x, 2)
     inputs = hcat(state.conv, linear(w.in_proj_qkv.weight, x))
     windows = stack((inputs[:, j+1:j+T] for j in 1:convK); dims = 2)
     kernel = @rearrange(w.conv1d.weight, "k 1 n -> n k")
     y = silu.(@einsum(kernel, windows, "n k, n k t -> n t"))
-    conv = inputs[:, end-convK+1:end]
+    state.conv .= inputs[:, end-convK+1:end]
 
     nq = DkL * HkL
     r = HvL ÷ HkL
@@ -154,31 +155,30 @@ function deltanet(w, cfg, x, state)
     b = linear(w.in_proj_b.weight, x)
     decay = exp.(.-exp.(w.A_log) .* softplus.(a .+ w.dt_bias))
     o, S = delta_rule(state.S, q, k, v, decay, sigmoid.(b))
+    state.S .= S
 
     z = @rearrange(linear(w.in_proj_z.weight, x), "(d h) t -> d h t"; d = DvL)
     gated = rms(o, eps) .* w.norm.weight .* silu.(z)
-    linear(w.out_proj.weight, @rearrange(gated, "d h t -> (d h) t")), (; S, conv)
+    linear(w.out_proj.weight, @rearrange(gated, "d h t -> (d h) t"))
 end
 
 # ── the model ────────────────────────────────────────────────────────────────
 
 # The head is the embedding (the 4B ties them).
-function forward(w, cfg, states, tokens, positions)
+function forward!(w, cfg, states, tokens, positions)
     x = w.embed_tokens.weight[:, tokens]
-    after = ()
     for (i, layer) in enumerate(w.layers)
         xn = rmsnorm(x, layer.input_layernorm.weight, cfg.eps)
         if cfg.layer_types[i] == "full_attention"
-            h, state = attention(layer.self_attn, cfg, xn, states[i], positions)
+            h = attention!(states[i], layer.self_attn, cfg, xn, positions)
         else
-            h, state = deltanet(layer.linear_attn, cfg, xn, states[i])
+            h = deltanet!(states[i], layer.linear_attn, cfg, xn)
         end
-        after = (after..., state)
         x = residual(x, h)
         x = residual(x, mlp(layer.mlp, rmsnorm(x, layer.post_attention_layernorm.weight, cfg.eps)))
     end
     # The logits are scored wide: in the stream's type, near ties would tie.
     last = rmsnorm(x[:, end], w.norm.weight, cfg.eps)
     logits = @einsum(w.embed_tokens.weight, wide(last), "d v, d -> v")
-    Int32(argmax(logits)), after
+    Int32(argmax(logits))
 end

@@ -3,8 +3,9 @@
 #
 # The reference is the model in Float64. A prefill of T tokens, the same
 # tokens one at a time, and a prefill resumed over kept states must give the
-# same token and the same states; the model in Float32 must follow the
-# reference to rounding.
+# same token and leave the same states; the model in Float32 must follow the
+# reference to rounding. The model writes its states, so each run starts from
+# empty states of its own.
 
 using Test
 using Random
@@ -26,11 +27,14 @@ end
 
 empty_states(cfg, T) = Tuple(empty_state(kind, cfg, T) for kind in cfg.layer_types)
 
-# The tokens one at a time, each given the states the one before left.
-function decoded(w, cfg, states, tokens, positions)
+# The model run into `states`, returning the token with them.
+run!(w, cfg, states, tokens, positions) = (forward!(w, cfg, states, tokens, positions), states)
+
+# The tokens one at a time, each over the states the one before left.
+function decoded!(w, cfg, states, tokens, positions)
     token = nothing
     for (t, p) in zip(tokens, positions)
-        token, states = forward(w, cfg, states, [t], [p])
+        token = forward!(w, cfg, states, [t], [p])
     end
     token, states
 end
@@ -47,25 +51,25 @@ positions = Int32.(1:T)
 
 @testset "the model, eagerly" begin
     w = weights(st, Float64)
-    token, states = forward(w, cfg, empty_states(cfg, Float64), tokens, positions)
+    token, states = run!(w, cfg, empty_states(cfg, Float64), tokens, positions)
 
     @testset "a prefill is its tokens one at a time" begin
-        token1, states1 = decoded(w, cfg, empty_states(cfg, Float64), tokens, positions)
+        token1, states1 = decoded!(w, cfg, empty_states(cfg, Float64), tokens, positions)
         @test token1 == token
         @test agree(states1, states; rtol = 1e-10)
     end
 
     @testset "a prefill resumed over kept states is the whole prefill" begin
         P = 4
-        _, kept = forward(w, cfg, empty_states(cfg, Float64), tokens[1:P], positions[1:P])
-        token2, states2 = forward(w, cfg, kept, tokens[P+1:T], positions[P+1:T])
+        _, kept = run!(w, cfg, empty_states(cfg, Float64), tokens[1:P], positions[1:P])
+        token2, states2 = run!(w, cfg, kept, tokens[P+1:T], positions[P+1:T])
         @test token2 == token
         @test agree(states2, states; rtol = 1e-10)
     end
 
     @testset "Float32 follows Float64" begin
         w32 = weights(st, Float32)
-        token32, states32 = forward(w32, cfg, empty_states(cfg, Float32), tokens, positions)
+        token32, states32 = run!(w32, cfg, empty_states(cfg, Float32), tokens, positions)
         @test token32 == token
         @test agree(states32, states; rtol = 1e-4)
     end
