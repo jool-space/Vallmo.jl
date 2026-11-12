@@ -9,7 +9,7 @@
 #   config     `config(cj; Ctx)` (checkpoint.jl)
 #   states     one per layer, in the layers' order, each of B sequences
 #              (`states(config, B, like)` makes them empty):
-#                attention  (K, V)     each (Dh, Ctx, Hkv, B)
+#                attention  (K, V)     each (Dh, Hkv, Ctx, B)
 #                DeltaNet   (S, conv)  S (DkL, DvL, HvL, B); conv (n, convK, B),
 #                                      the conv's last convK inputs,
 #                                      n = 2·DkL·HkL + DvL·HvL
@@ -47,7 +47,7 @@ function states(cfg, B, like::AbstractArray)
     low, high = eltype(like), promote_type(eltype(like), Float32)
     n = 2DkL * HkL + DvL * HvL
     Tuple(kind == "full_attention" ?
-        (K = zeroed(low, Dh, Ctx, Hkv, B), V = zeroed(low, Dh, Ctx, Hkv, B)) :
+        (K = zeroed(low, Dh, Hkv, Ctx, B), V = zeroed(low, Dh, Hkv, Ctx, B)) :
         (S = zeroed(high, DkL, DvL, HvL, B), conv = zeroed(low, n, convK, B))
         for kind in layer_types)
 end
@@ -117,23 +117,21 @@ function attention!(state, w, cfg, x, positions)
     k = rope(rmsnorm(k, w.k_norm.weight, eps), positions, cfg)
     v = @rearrange(linear(w.v_proj.weight, x), "(d h) t b -> d h t b"; d = Dh)
 
-    # A cache's positions and its sequences are not neighbouring axes, so one
-    # index cannot name (position, sequence): each sequence writes its own.
+    # Each token's place in the caches is its (position, sequence).
     (; K, V) = state
-    for b in axes(K, 4)
-        K[:, positions[:, b], :, b] .= @rearrange(k[:, :, :, b], "d h t -> d t h")
-        V[:, positions[:, b], :, b] .= @rearrange(v[:, :, :, b], "d h t -> d t h")
-    end
+    at = CartesianIndex.(positions, @rearrange(axes(positions, 2), "b -> 1 b"))
+    K[:, :, at] .= k
+    V[:, :, at] .= v
 
     # The scores read the queries in the cache's type, as the rule has a
     # product's operands. The output's product reads the softmax as it is: p
     # rounded would be another model, its division no longer the product's.
-    scores = @einsum(K, eltype(K).(q), "d c h b, d (g h) t b -> c g h t b") ./ sqrt(Float32(Dh))
-    seen = axes(K, 2) .<= @rearrange(positions, "t b -> 1 1 1 t b")
+    scores = @einsum(K, eltype(K).(q), "d h c b, d (g h) t b -> c g h t b") ./ sqrt(Float32(Dh))
+    seen = axes(K, 3) .<= @rearrange(positions, "t b -> 1 1 1 t b")
     scores = ifelse.(seen, scores, typemin(eltype(scores)))
     p = exp.(scores .- @reduce(maximum, scores, "c g h t b -> 1 g h t b"))
     p = p ./ @reduce(sum, p, "c g h t b -> 1 g h t b")
-    o = @einsum(V, p, "d c h b, c g h t b -> d (g h) t b") .* sigmoid.(gate)
+    o = @einsum(V, p, "d h c b, c g h t b -> d (g h) t b") .* sigmoid.(gate)
     linear(w.o_proj.weight, @rearrange(o, "d h t b -> (d h) t b"))
 end
 
