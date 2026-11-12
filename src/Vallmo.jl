@@ -15,6 +15,7 @@ public forward!
 # Generation on the model, run by a backend: eager here, Tempest and Reactant
 # as package extensions (ext/).
 include("engine.jl")
-public Model, load, states, prefill!, generate, Backend, Eager, TempestBackend, ReactantBackend
+public Model, load, states, on_device, prefill!, prefill, generate, synchronize
+public Backend, Eager, TempestBackend, ReactantBackend
 
 end

@@ -14,12 +14,16 @@
 
 # ── backends ─────────────────────────────────────────────────────────────────
 
-# A backend runs `forward!`. It is two functions:
+# A backend runs `forward!`. It is two functions, and a third with a default:
 #
 #   place(backend, x)              a host array as the backend's programs take
 #                                  it: the weights, once, at load
 #   program(backend, f, args...)   f as a callable for calls alike `args`,
 #                                  made once for each call shape
+#   synchronize(backend, x)        returns once what its programs write into
+#                                  the arrays of x is written; a result read
+#                                  back already waits for its own work, and on
+#                                  one stream for all before it (the default)
 #
 # Eager is here. Tempest and Reactant are package extensions, loaded with
 # their package (`using Vallmo, Tempest`); each adds its methods for the
@@ -28,6 +32,7 @@ abstract type Backend end
 
 place(b::Backend, x) = needs(b)
 program(b::Backend, f, args...) = needs(b)
+synchronize(b::Backend, x) = nothing
 needs(b) = error("$(nameof(typeof(b))) needs its package: `using $(chopsuffix(string(nameof(typeof(b))), "Backend"))`")
 
 """
@@ -99,7 +104,7 @@ function load(path; Ctx, backend = Eager())
     Model(weights, cfg; backend)
 end
 
-# An array of the host's where the weights are.
+# An array of the host's where the weights are: tokens and positions.
 on_device(m::Model, x::AbstractArray) = copyto!(similar(m.weights.embed_tokens.weight, eltype(x), size(x)), x)
 
 # Empty states for B sequences alike the weights: where they are, the caches
@@ -159,6 +164,28 @@ function prefill!(m::Model, states, prompt; chunks = (64, 16, 1))
 end
 
 """
+    prefill(model, prompts; chunks = (64, 16, 1)) -> (states, tokens)
+
+The states of a batch, one sequence for each of `prompts` (vectors of 1-based
+token ids), after its prompt, and the token after each. Each prompt is
+prefilled alone, in chunks, into states of one sequence, then set into the
+batch's.
+"""
+function prefill(m::Model, prompts; chunks = (64, 16, 1))
+    B, Ctx = length(prompts), m.config.Ctx
+    all(p -> 1 <= length(p) <= Ctx, prompts) || throw(ArgumentError("each prompt must hold 1 to Ctx = $Ctx tokens"))
+    batch = states(m, B)
+    one = B == 1 ? batch : states(m, 1)
+    next = map(enumerate(prompts)) do (b, prompt)
+        b == 1 || foreach(x -> fill!(x, zero(eltype(x))), arrays(one))
+        token = prefill!(m, one, prompt; chunks)
+        B == 1 || set!(batch, b, one)
+        token
+    end
+    batch, next
+end
+
+"""
     generate(model, prompts; max_new, eos = model.config.eos, chunks = (64, 16, 1))
 
 Greedy continuations of `prompts`, each a vector of 1-based token ids,
@@ -169,15 +196,8 @@ batch, its tokens no longer kept, until every sequence has stopped.
 """
 function generate(m::Model, prompts; max_new, eos = m.config.eos, chunks = (64, 16, 1))
     B, Ctx = length(prompts), m.config.Ctx
-    all(p -> 1 <= length(p) <= Ctx, prompts) || throw(ArgumentError("each prompt must hold 1 to Ctx = $Ctx tokens"))
-    batch = states(m, B)
-    one = B == 1 ? batch : states(m, 1)
-    outputs = map(enumerate(prompts)) do (b, prompt)
-        b == 1 || foreach(x -> fill!(x, zero(eltype(x))), arrays(one))
-        next = prefill!(m, one, prompt; chunks)
-        B == 1 || set!(batch, b, one)
-        [next]
-    end
+    batch, next = prefill(m, prompts; chunks)
+    outputs = [[t] for t in next]
 
     # A sequence's last token is its token number `fed`, at that position.
     fed(b) = length(prompts[b]) + length(outputs[b])

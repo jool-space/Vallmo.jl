@@ -6,4 +6,4 @@
 /cli/Manifest*.toml
 /docs/build/
 .CondaPkg
-models
+models/bench/*.tsv

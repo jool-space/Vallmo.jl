@@ -38,3 +38,24 @@ model = Vallmo.load("models/Qwen3.5-4B"; Ctx = 4096, backend = Vallmo.TempestBac
 or by Reactant, `using Vallmo, Reactant` and `backend = Vallmo.ReactantBackend()`.
 The first call of each shape compiles `forward!` for it, which takes from
 seconds to about a minute; later calls run the compiled program.
+
+## Benchmark
+
+`bench/decode.jl` is the scoreboard: the same script for every backend,
+through the engine's interface alone. It times each program's first call,
+a chunk of 64 tokens, and a decode step at 1, 4 and 16 sequences; holds
+greedy tokens to recorded ones where given; and appends a row of each to a
+TSV with the backend's version, Vallmo's commit and the device.
+
+```sh
+julia --project=ENV bench/decode.jl tempest  models/Qwen3.5-4B --ctx 512
+julia --project=ENV bench/decode.jl reactant models/Qwen3.5-4B --ctx 512
+julia --project=ENV bench/decode.jl eager    models/Qwen3.5-4B --ctx 512 --steps 3
+```
+
+`ENV` is an environment with Vallmo and the backend's packages: Tempest,
+CUDACore, cuTile, cuBLAS and cuDNN; Reactant; or CUDA.jl, whose OMEinsum
+extension the model's products need eagerly on the GPU. `--reference DIR`
+names `prompts.jls` and `vallmo.jls` to hold tokens to, and `--tsv FILE`
+where rows go (`bench/decode.tsv`, not kept in the repository).
+
