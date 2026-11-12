@@ -52,24 +52,9 @@ end
 # An array of the host's on the weights' device.
 on_device(m::Model, x::AbstractArray) = copyto!(similar(m.weights.embed_tokens.weight, eltype(x), size(x)), x)
 
-"""
-    states(model, B)
-
-Empty states for B sequences, on the weights' device, laid out as model.jl
-states them: the caches and the conv's inputs in the weights' element type,
-the delta rule's S at least in Float32, as the model computes it.
-"""
-function states(m::Model, B)
-    (; Dh, Hkv, Ctx, DkL, HkL, DvL, HvL, convK, layer_types) = m.config
-    E = m.weights.embed_tokens.weight
-    zeroed(T, dims...) = fill!(similar(E, T, dims), zero(T))
-    low, high = eltype(E), promote_type(eltype(E), Float32)
-    n = 2DkL * HkL + DvL * HvL
-    Tuple(kind == "full_attention" ?
-        (K = zeroed(low, Dh, Ctx, Hkv, B), V = zeroed(low, Dh, Ctx, Hkv, B)) :
-        (S = zeroed(high, DkL, DvL, HvL, B), conv = zeroed(low, n, convK, B))
-        for kind in layer_types)
-end
+# Empty states for B sequences alike the weights: on their device, the
+# caches in their element type (`states` of model.jl).
+states(m::Model, B) = states(m.config, B, m.weights.embed_tokens.weight)
 
 arrays(states) = Iterators.flatten(states)
 

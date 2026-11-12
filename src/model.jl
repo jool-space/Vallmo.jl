@@ -7,7 +7,8 @@
 #
 #   weights    the checkpoint's own tree, `tree(st).model.language_model`
 #   config     `config(cj; Ctx)` (checkpoint.jl)
-#   states     one per layer, in the layers' order, each of B sequences:
+#   states     one per layer, in the layers' order, each of B sequences
+#              (`states(config, B, like)` makes them empty):
 #                attention  (K, V)     each (Dh, Ctx, Hkv, B)
 #                DeltaNet   (S, conv)  S (DkL, DvL, HvL, B); conv (n, convK, B),
 #                                      the conv's last convK inputs,
@@ -35,6 +36,21 @@
 
 using Einops
 using Statistics: mean
+
+# The states of B sequences, empty, as the header lays them out: arrays of
+# the kind of `like` (an `Array`, a `CuArray`), the caches and the conv's
+# inputs in its element type, the delta rule's S at least in Float32, as the
+# rule below computes it.
+function states(cfg, B, like::AbstractArray)
+    (; Dh, Hkv, Ctx, DkL, HkL, DvL, HvL, convK, layer_types) = cfg
+    zeroed(T, dims...) = fill!(similar(like, T, dims), zero(T))
+    low, high = eltype(like), promote_type(eltype(like), Float32)
+    n = 2DkL * HkL + DvL * HvL
+    Tuple(kind == "full_attention" ?
+        (K = zeroed(low, Dh, Ctx, Hkv, B), V = zeroed(low, Dh, Ctx, Hkv, B)) :
+        (S = zeroed(high, DkL, DvL, HvL, B), conv = zeroed(low, n, convK, B))
+        for kind in layer_types)
+end
 
 # Numerics, as one rule: what is held in memory and what a product reads
 # are in the weights' element type (the residual stream and what its norms

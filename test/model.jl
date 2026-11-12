@@ -19,14 +19,8 @@ include("tiny.jl")
 # The model's weights: the tiny checkpoint's tree, every array in element type T.
 weights(st, T) = tree(Dict(name => T.(x) for (name, x) in st)).model.language_model
 
-function empty_state(kind, cfg, T, B)
-    (; Dh, Hkv, Ctx, DkL, HkL, DvL, HvL, convK) = cfg
-    kind == "full_attention" && return (K = zeros(T, Dh, Ctx, Hkv, B), V = zeros(T, Dh, Ctx, Hkv, B))
-    n = 2DkL * HkL + DvL * HvL
-    (S = zeros(T, DkL, DvL, HvL, B), conv = zeros(T, n, convK, B))
-end
-
-empty_states(cfg, T, B) = Tuple(empty_state(kind, cfg, T, B) for kind in cfg.layer_types)
+# Empty states of B sequences, in element type T, as the model lays them out.
+empty_states(cfg, T, B) = states(cfg, B, zeros(T, 0))
 
 # Sequence b of a batch's states, as the states of a batch of one; and the
 # states of batches side by side, as one batch.
