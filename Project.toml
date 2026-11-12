@@ -8,27 +8,31 @@ projects = ["test", "chat", "cli"]
 
 [deps]
 BFloat16s = "ab4f0b2a-ad5b-11e8-123f-65d77653426b"
-Bop = "0573b79a-4d3c-4b70-9b60-9925c78b8eda"
 CUDACore = "bd0ed864-bdfe-4181-a5ed-ce625a5fdea2"
-HTTP = "cd3eb016-35fb-5094-929b-558a96fad6f3"
+Einops = "e3ce28c8-8bfb-4704-8add-e3e7f14b55c9"
 JSON = "682c06a0-de6a-54ab-a142-c8b1cf79cde6"
-LinearAlgebra = "37e2e46d-f89d-539d-b4ee-838fcccc9c8e"
 Microfloats = "31c70f10-a750-4521-b13c-797315ae2933"
 Mmap = "a63ad114-7e13-5084-954f-fe012c677804"
-Pol = "4d414b72-cacd-4c1f-bb87-6585853948d5"
-cuBLASLt = "448fee3d-7d89-4b6e-8554-2e2b5f03afa7"
+Statistics = "10745b16-79ce-11e8-11f9-7d13ad32a3b2"
+Tempest = "aba8ef0c-1387-4c24-84ad-a51c8dc32f50"
+cuBLAS = "182d3088-87b7-4494-8cad-fc6afaa545bc"
+cuDNN = "02a925ec-e4fe-4b08-9a7e-0d78e3d38ccd"
 cuTile = "0dea8319-8c4a-4662-a73d-20234d115b9a"
+
+[sources]
+Tempest = {path = "../Tempest"}
+cuTile = {rev = "main", url = "https://github.com/JuliaGPU/cuTile.jl"}
 
 [compat]
 BFloat16s = "0.6.1"
-Bop = "0.1.0"
-CUDACore = "6.3"
-HTTP = "1"
+CUDACore = "6.4"
+Einops = "0.3"
 JSON = "1.6.1"
-LinearAlgebra = "1.11"
 Microfloats = "0.2.2"
 Mmap = "1.11.0"
-Pol = "0.2.0"
-cuBLASLt = "0.1.1"
+Statistics = "1"
+Tempest = "0.1"
+cuBLAS = "6.4"
+cuDNN = "6.4"
 cuTile = "1"
 julia = "1.11"

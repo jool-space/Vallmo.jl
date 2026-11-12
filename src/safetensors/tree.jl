@@ -45,6 +45,12 @@ function _tree(entries)
     return Tree((; (Symbol(k) => _tree(groups[k]) for k in sort!(collect(keys(groups))))...))
 end
 
+# The tree with `f` applied to each leaf, as in moving every array to a
+# device: `mapleaves(CuArray, t)`.
+mapleaves(f, t::Tree) = Tree(map(x -> mapleaves(f, x), getfield(t, :fields)))
+mapleaves(f, v::Vector{<:Tree}) = [mapleaves(f, x) for x in v]
+mapleaves(f, x) = f(x)
+
 # ── printing ─────────────────────────────────────────────────────────────────
 
 Base.show(io::IO, t::Tree) = print(io, "Tree(", join(propertynames(t), ", "), ")")

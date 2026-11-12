@@ -207,3 +207,8 @@ end
     end
 
 end
+
+# The model is held to itself with nothing of Vallmo loaded, and the engine
+# to the model: each in a module of its own.
+module ModelTests include("model.jl") end
+module EngineTests include("engine.jl") end

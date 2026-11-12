@@ -1,23 +1,23 @@
 module Vallmo
 
+# Checkpoints: safetensors and GGUF read in place, into the tree of weights
+# the model takes.
 include("safetensors/safetensors.jl")
-public safetensors
-
 include("gguf/gguf.jl")
-public GGUF
+include("gguf/llamacpp.jl")
+include("checkpoint.jl")
+public safetensors, GGUF, open_checkpoint, config
 
-include("splitaxis.jl")
-public splitaxis
+# The model, as plain array code.
+include("model.jl")
+public forward!
 
-include("sizes.jl")
-include("kernels/kernels.jl")
-include("linear.jl")
-
-include("llm/llm.jl")
-public Generation, generate!, generate_captured!, CaptureSession, reset!, qwen35
-public snapshot, snapshot!, restore!
-
-include("server.jl")
-public serve
+# Generation on the model compiled by Tempest. The kernel packages are loaded
+# for what they offer Tempest's plans: each runs some of a program faster,
+# none is needed for it to run.
+using CUDACore: CuArray
+import cuTile, cuBLAS, cuDNN
+include("engine.jl")
+public Model, load, states, prefill!, generate
 
 end
