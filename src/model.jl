@@ -117,11 +117,16 @@ function attention!(state, w, cfg, x, positions)
     k = rope(rmsnorm(k, w.k_norm.weight, eps), positions, cfg)
     v = @rearrange(linear(w.v_proj.weight, x), "(d h) t b -> d h t b"; d = Dh)
 
-    # Each token's place in the caches is its (position, sequence).
+    # Each sequence writes its tokens at its own positions. Were an array of
+    # Cartesian indices built from traced positions taken by every compiler,
+    # this would be one statement, each token's place its (position,
+    # sequence): `at = CartesianIndex.(positions, @rearrange(axes(positions,
+    # 2), "b -> 1 b")); K[:, :, at] .= k`.
     (; K, V) = state
-    at = CartesianIndex.(positions, @rearrange(axes(positions, 2), "b -> 1 b"))
-    K[:, :, at] .= k
-    V[:, :, at] .= v
+    for b in axes(positions, 2)
+        K[:, :, positions[:, b], b:b] = k[:, :, :, b:b]
+        V[:, :, positions[:, b], b:b] = v[:, :, :, b:b]
+    end
 
     # The scores read the queries in the cache's type, as the rule has a
     # product's operands. The output's product reads the softmax as it is: p
@@ -207,5 +212,5 @@ function forward!(w, cfg, states, tokens, positions)
     last = rmsnorm(x[:, end, :], w.norm.weight, cfg.eps)
     logits = @einsum(w.embed_tokens.weight, wide(last), "d v, d b -> v b")
     # Each sequence's token is the row of its column's largest logit.
-    Int32.(getindex.(vec(argmax(logits; dims = 1)), 1))
+    Int32.(vec(mapslices(argmax, logits; dims = 1)))
 end
