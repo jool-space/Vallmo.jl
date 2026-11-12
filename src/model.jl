@@ -3,27 +3,35 @@
 # CPU is the reference, and it is what a compiler is handed. Shapes are
 # spelled with Einops, so each line names the axes it moves.
 #
-#     forward!(weights, config, states, tokens, positions) -> token
+#     forward!(weights, config, states, tokens, positions) -> tokens
 #
 #   weights    the checkpoint's own tree, `tree(st).model.language_model`
 #   config     `config(cj; Ctx)` (checkpoint.jl)
-#   states     one per layer, in the layers' order:
-#                attention  (K, V)     each (Dh, Ctx, Hkv)
-#                DeltaNet   (S, conv)  S (DkL, DvL, HvL); conv (n, convK), the
-#                                      conv's last convK inputs, n = 2·DkL·HkL + DvL·HvL
-#   tokens     (T,) Int32, 1-based
-#   positions  (T,) Int32, 1-based: where in the context the tokens sit
+#   states     one per layer, in the layers' order, each of B sequences:
+#                attention  (K, V)     each (Dh, Ctx, Hkv, B)
+#                DeltaNet   (S, conv)  S (DkL, DvL, HvL, B); conv (n, convK, B),
+#                                      the conv's last convK inputs,
+#                                      n = 2·DkL·HkL + DvL·HvL
+#   tokens     (T, B) Int32, 1-based: T tokens of each of B sequences
+#   positions  (T, B) Int32, 1-based: where in its sequence's context each
+#              token sits
 #
-# It returns the greedy next token after the last of `tokens` and leaves in
-# `states` the states after them: the states are the one thing it writes, each
-# where it is, a cache at the tokens' positions. One token is a decode step; T
-# tokens into empty states are a prefill; T tokens at later positions into
-# kept states are a prefill resumed. test/model.jl holds the three to each
-# other.
+# It returns the greedy next token of each sequence, (B,) Int32, after the
+# last of its tokens, and leaves in `states` the states after them: the states
+# are the one thing it writes, each where it is, a cache at its sequence's
+# positions. One token is a decode step; T tokens into empty states are a
+# prefill; T tokens at later positions into kept states are a prefill resumed.
 #
-# Axes, by the letters the patterns use: `t` tokens, `c` the cache's
-# positions, `d` a head's features, `h` heads, `g` the query heads that share
-# a key head, `i` and `o` a linear's inputs and outputs.
+# The sequences of a batch share nothing but the weights. Each has its own
+# states and its own positions, and reads its cache up to its own position,
+# so sequences of different lengths step together. Every (t, b) is a token of
+# its sequence: a batch steps T tokens of each. test/model.jl holds each
+# sequence of a batch to itself alone, and the three uses to each other.
+#
+# Axes, by the letters the patterns use: `t` tokens, `b` the batch's
+# sequences, `c` the cache's positions, `d` a head's features, `h` heads, `g`
+# the query heads that share a key head, `i` and `o` a linear's inputs and
+# outputs. The batch is the last axis of every array that has one.
 
 using Einops
 using Statistics: mean
@@ -71,62 +79,66 @@ function rope(x, positions, cfg)
     r = cfg.rot_half
     # The frequencies stay one broadcast over the range, which runs where the
     # positions are, rather than an array built apart from them.
-    p = @rearrange(positions .- 1, "t -> 1 1 t")
+    p = @rearrange(positions .- 1, "t b -> 1 1 t b")
     angle = Float32.(cfg.theta .^ .-((0:r-1) ./ r)) .* p
     c = cos.(angle)
     s = sin.(angle)
-    a = x[1:r, :, :]
-    b = x[r+1:2r, :, :]
-    vcat(a .* c .- b .* s, b .* c .+ a .* s, x[2r+1:end, :, :])
+    a = x[1:r, :, :, :]
+    b = x[r+1:2r, :, :, :]
+    vcat(a .* c .- b .* s, b .* c .+ a .* s, x[2r+1:end, :, :, :])
 end
 
 # `q_proj` gives each query head its query and then its output gate. Keys and
-# values are written into the state's caches at the tokens' positions, and
-# each query reads the cache up to its own position, which is causality and
-# the cache's length at once.
+# values are written into the state's caches at the tokens' positions, each
+# sequence at its own, and each query reads its sequence's cache up to its own
+# position, which is causality and the cache's length at once.
 function attention!(state, w, cfg, x, positions)
     (; Dh, eps) = cfg
-    qg = @rearrange(linear(w.q_proj.weight, x), "(d s h) t -> d s h t"; d = Dh, s = 2)
-    q = rope(rmsnorm(qg[:, 1, :, :], w.q_norm.weight, eps), positions, cfg)
-    gate = qg[:, 2, :, :]
-    k = @rearrange(linear(w.k_proj.weight, x), "(d h) t -> d h t"; d = Dh)
+    qg = @rearrange(linear(w.q_proj.weight, x), "(d s h) t b -> d s h t b"; d = Dh, s = 2)
+    q = rope(rmsnorm(qg[:, 1, :, :, :], w.q_norm.weight, eps), positions, cfg)
+    gate = qg[:, 2, :, :, :]
+    k = @rearrange(linear(w.k_proj.weight, x), "(d h) t b -> d h t b"; d = Dh)
     k = rope(rmsnorm(k, w.k_norm.weight, eps), positions, cfg)
-    v = @rearrange(linear(w.v_proj.weight, x), "(d h) t -> d h t"; d = Dh)
+    v = @rearrange(linear(w.v_proj.weight, x), "(d h) t b -> d h t b"; d = Dh)
 
+    # A cache's positions and its sequences are not neighbouring axes, so one
+    # index cannot name (position, sequence): each sequence writes its own.
     (; K, V) = state
-    K[:, positions, :] .= @rearrange(k, "d h t -> d t h")
-    V[:, positions, :] .= @rearrange(v, "d h t -> d t h")
+    for b in axes(K, 4)
+        K[:, positions[:, b], :, b] .= @rearrange(k[:, :, :, b], "d h t -> d t h")
+        V[:, positions[:, b], :, b] .= @rearrange(v[:, :, :, b], "d h t -> d t h")
+    end
 
     # The scores read the queries in the cache's type, as the rule has a
     # product's operands. The output's product reads the softmax as it is: p
     # rounded would be another model, its division no longer the product's.
-    scores = @einsum(K, eltype(K).(q), "d c h, d (g h) t -> c g h t") ./ sqrt(Float32(Dh))
-    seen = axes(K, 2) .<= @rearrange(positions, "t -> 1 1 1 t")
+    scores = @einsum(K, eltype(K).(q), "d c h b, d (g h) t b -> c g h t b") ./ sqrt(Float32(Dh))
+    seen = axes(K, 2) .<= @rearrange(positions, "t b -> 1 1 1 t b")
     scores = ifelse.(seen, scores, typemin(eltype(scores)))
-    p = exp.(scores .- @reduce(maximum, scores, "c g h t -> 1 g h t"))
-    p = p ./ @reduce(sum, p, "c g h t -> 1 g h t")
-    o = @einsum(V, p, "d c h, c g h t -> d (g h) t") .* sigmoid.(gate)
-    linear(w.o_proj.weight, @rearrange(o, "d h t -> (d h) t"))
+    p = exp.(scores .- @reduce(maximum, scores, "c g h t b -> 1 g h t b"))
+    p = p ./ @reduce(sum, p, "c g h t b -> 1 g h t b")
+    o = @einsum(V, p, "d c h b, c g h t b -> d (g h) t b") .* sigmoid.(gate)
+    linear(w.o_proj.weight, @rearrange(o, "d h t b -> (d h) t b"))
 end
 
 # ── gated DeltaNet ───────────────────────────────────────────────────────────
 
-# One token of the delta rule, a state S (i, j) to each value head: it decays,
-# is corrected toward v along k by β, and is read along q.
+# One token of the delta rule, a state S (i, j) to each value head of each
+# sequence: it decays, is corrected toward v along k by β, and is read along q.
 function delta_step(S, q, k, v, decay, β)
-    S = S .* @rearrange(decay, "h -> 1 1 h")
-    δ = @rearrange(β, "h -> 1 h") .* (v .- @einsum(S, k, "i j h, i h -> j h"))
-    S = S .+ @einsum(k, δ, "i h, j h -> i j h")
-    S, @einsum(S, q, "i j h, i h -> j h")
+    S = S .* @rearrange(decay, "h b -> 1 1 h b")
+    δ = @rearrange(β, "h b -> 1 h b") .* (v .- @einsum(S, k, "i j h b, i h b -> j h b"))
+    S = S .+ @einsum(k, δ, "i h b, j h b -> i j h b")
+    S, @einsum(S, q, "i j h b, i h b -> j h b")
 end
 
 function delta_rule(S, q, k, v, decay, β)
     outputs = []
     for t in axes(q, 3)
-        S, o = delta_step(S, q[:, :, t], k[:, :, t], v[:, :, t], decay[:, t], β[:, t])
+        S, o = delta_step(S, q[:, :, t, :], k[:, :, t, :], v[:, :, t, :], decay[:, t, :], β[:, t, :])
         push!(outputs, o)
     end
-    stack(outputs), S
+    @rearrange(stack(outputs), "j h b t -> j h t b"), S
 end
 
 # `in_proj_qkv` gives the channels q | k | v, which a depthwise causal conv
@@ -138,18 +150,18 @@ function deltanet!(state, w, cfg, x)
     (; DkL, HkL, DvL, HvL, convK, eps) = cfg
     T = size(x, 2)
     inputs = hcat(state.conv, linear(w.in_proj_qkv.weight, x))
-    windows = stack((inputs[:, j+1:j+T] for j in 1:convK); dims = 2)
+    windows = stack((inputs[:, j+1:j+T, :] for j in 1:convK); dims = 2)
     kernel = @rearrange(w.conv1d.weight, "k 1 n -> n k")
-    y = silu.(@einsum(kernel, windows, "n k, n k t -> n t"))
-    state.conv .= inputs[:, end-convK+1:end]
+    y = silu.(@einsum(kernel, windows, "n k, n k t b -> n t b"))
+    state.conv .= inputs[:, end-convK+1:end, :]
 
     nq = DkL * HkL
     r = HvL ÷ HkL
-    q = @rearrange(y[1:nq, :], "(d h) t -> d h t"; d = DkL)
-    k = @rearrange(y[nq+1:2nq, :], "(d h) t -> d h t"; d = DkL)
-    v = @rearrange(y[2nq+1:end, :], "(d h) t -> d h t"; d = DvL)
-    q = @repeat(unit(q) ./ sqrt(Float32(DkL)), "d h t -> d (r h) t"; r)
-    k = @repeat(unit(k), "d h t -> d (r h) t"; r)
+    q = @rearrange(y[1:nq, :, :], "(d h) t b -> d h t b"; d = DkL)
+    k = @rearrange(y[nq+1:2nq, :, :], "(d h) t b -> d h t b"; d = DkL)
+    v = @rearrange(y[2nq+1:end, :, :], "(d h) t b -> d h t b"; d = DvL)
+    q = @repeat(unit(q) ./ sqrt(Float32(DkL)), "d h t b -> d (r h) t b"; r)
+    k = @repeat(unit(k), "d h t b -> d (r h) t b"; r)
 
     a = linear(w.in_proj_a.weight, x)
     b = linear(w.in_proj_b.weight, x)
@@ -157,9 +169,9 @@ function deltanet!(state, w, cfg, x)
     o, S = delta_rule(state.S, q, k, v, decay, sigmoid.(b))
     state.S .= S
 
-    z = @rearrange(linear(w.in_proj_z.weight, x), "(d h) t -> d h t"; d = DvL)
+    z = @rearrange(linear(w.in_proj_z.weight, x), "(d h) t b -> d h t b"; d = DvL)
     gated = rms(o, eps) .* w.norm.weight .* silu.(z)
-    linear(w.out_proj.weight, @rearrange(gated, "d h t -> (d h) t"))
+    linear(w.out_proj.weight, @rearrange(gated, "d h t b -> (d h) t b"))
 end
 
 # ── the model ────────────────────────────────────────────────────────────────
@@ -178,7 +190,8 @@ function forward!(w, cfg, states, tokens, positions)
         x = residual(x, mlp(layer.mlp, rmsnorm(x, layer.post_attention_layernorm.weight, cfg.eps)))
     end
     # The logits are scored wide: in the stream's type, near ties would tie.
-    last = rmsnorm(x[:, end], w.norm.weight, cfg.eps)
-    logits = @einsum(w.embed_tokens.weight, wide(last), "d v, d -> v")
-    Int32(argmax(logits))
+    last = rmsnorm(x[:, end, :], w.norm.weight, cfg.eps)
+    logits = @einsum(w.embed_tokens.weight, wide(last), "d v, d b -> v b")
+    # Each sequence's token is the row of its column's largest logit.
+    Int32.(getindex.(vec(argmax(logits; dims = 1)), 1))
 end
