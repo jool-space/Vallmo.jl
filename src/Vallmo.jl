@@ -12,12 +12,9 @@ public safetensors, GGUF, open_checkpoint, config
 include("model.jl")
 public forward!
 
-# Generation on the model compiled by Tempest. The kernel packages are loaded
-# for what they offer Tempest's plans: each runs some of a program faster,
-# none is needed for it to run.
-using CUDACore: CuArray
-import cuTile, cuBLAS, cuDNN
+# Generation on the model, run by a backend: eager here, Tempest and Reactant
+# as package extensions (ext/).
 include("engine.jl")
-public Model, load, states, prefill!, generate
+public Model, load, states, prefill!, generate, Backend, Eager, TempestBackend, ReactantBackend
 
 end

@@ -1,7 +1,8 @@
 # The engine held to the model, on the CPU and the tiny checkpoint: a batch
 # generates what its prompts generate alone, each new token is the model's
-# over the whole sequence read from empty states, the stops stop, and the
-# model compiled by Tempest generates what it does eagerly.
+# over the whole sequence read from empty states, and the stops stop, on the
+# eager backend with no compiler loaded. tempest.jl and reactant.jl hold the
+# compiled backends to it.
 
 using Test
 using Random
@@ -11,7 +12,7 @@ include("tiny.jl")
 cj, st = tiny_qwen35_checkpoint()
 cfg = Vallmo.config(cj; Ctx = 24)
 vocab = size(st["model.language_model.embed_tokens.weight"], 2)
-tiny(T; compiled = false) = Vallmo.Model(Vallmo.tree(Dict(k => T.(x) for (k, x) in st)).model.language_model, cfg; compiled)
+tiny(T; backend = Vallmo.Eager()) = Vallmo.Model(Vallmo.tree(Dict(k => T.(x) for (k, x) in st)).model.language_model, cfg; backend)
 prompt(rng, n) = Int32.(rand(rng, 1:vocab, n))
 prompts = [prompt(MersenneTwister(b), n) for (b, n) in enumerate((7, 2, 5))]
 never = Int32(0)    # an eos no token is
@@ -49,13 +50,5 @@ never = Int32(0)    # an eos no token is
         # 22 of the cache's 24 positions prompted: 3 tokens, the third never fed.
         long = [prompt(MersenneTwister(9), 22), prompts[2]]
         @test length.(Vallmo.generate(m, long; max_new = 10, eos = never)) == [3, 10]
-    end
-
-    @testset "compiled, it generates what it does eagerly" begin
-        two = prompts[[1, 3]]
-        eager = Vallmo.generate(tiny(Float32), two; max_new = 4, eos = never, chunks = (4, 1))
-        compiled = tiny(Float32; compiled = true)
-        @test Vallmo.generate(compiled, two; max_new = 4, eos = never, chunks = (4, 1)) == eager
-        @test sort(collect(keys(compiled.programs))) == [(1, 1), (1, 2), (4, 1)]
     end
 end

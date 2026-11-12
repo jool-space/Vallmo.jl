@@ -1,59 +1,109 @@
-# engine.jl — generation on `forward!`. The model file is what is compiled;
-# this file is where Tempest enters. A `Model` holds the weights where they
-# run and `forward!` compiled once for each shape of call it is given, T
-# tokens of B sequences; `generate` runs prompts through it.
+# engine.jl — generation on `forward!`. A `Model` holds the weights where a
+# backend runs them and, for each shape of call it is given, T tokens of B
+# sequences, what the backend made of `forward!` for it; `generate` runs
+# prompts through it. The engine names no compiler.
 #
-#     model = Vallmo.load("Qwen3.5-4B"; Ctx = 4096)
-#     Vallmo.generate(model, [prompt₁, prompt₂]; max_new = 64)   # 1-based ids
+#     model = Vallmo.load("Qwen3.5-4B"; Ctx = 4096)                # eager, on the CPU
+#     model = Vallmo.load("Qwen3.5-4B"; Ctx = 4096, backend = Vallmo.TempestBackend(CuArray))
+#     Vallmo.generate(model, [prompt₁, prompt₂]; max_new = 64)      # 1-based ids
 #
 # A prompt is prefilled alone, in chunks, into states of one sequence, which
 # are then set into the batch's; the batch then decodes one token of every
 # sequence a step. Prompts of different lengths need nothing more: each
 # sequence decodes at its own positions (model.jl).
 
-using Tempest: compile
+# ── backends ─────────────────────────────────────────────────────────────────
+
+# A backend runs `forward!`. It is two functions:
+#
+#   place(backend, x)              a host array as the backend's programs take
+#                                  it: the weights, once, at load
+#   program(backend, f, args...)   f as a callable for calls alike `args`,
+#                                  made once for each call shape
+#
+# Eager is here. Tempest and Reactant are package extensions, loaded with
+# their package (`using Vallmo, Tempest`); each adds its methods for the
+# backend named below.
+abstract type Backend end
+
+place(b::Backend, x) = needs(b)
+program(b::Backend, f, args...) = needs(b)
+needs(b) = error("$(nameof(typeof(b))) needs its package: `using $(chopsuffix(string(nameof(typeof(b))), "Backend"))`")
 
 """
-    Model(weights, config; compiled = true, measure = :none)
+    Eager(array = Array)
 
-The model's weights, the checkpoint's tree as `forward!` reads it, on the
-device that is to run it (arrays of its kind: `CuArray`s, or `Array`s for the
-CPU), its `config`, and the programs: `forward!` compiled by Tempest for each
-shape of call, (T, B), the first time a call of that shape is made, planned
-with `measure` (`:none`: from estimates alone). With `compiled = false` it
-runs `forward!` itself, eagerly.
+`forward!` run as it is, on arrays made by `array`: `Array` for the CPU,
+`CuArray` for the GPU.
 """
-struct Model{W, C}
+struct Eager{A} <: Backend
+    array::A
+end
+Eager() = Eager(Array)
+place(b::Eager, x) = b.array(x)
+program(::Eager, f, args...) = f
+
+"""
+    TempestBackend(array = Array; options...)
+
+`forward!` compiled by Tempest, `compile(forward!, args...; options...)`, on
+arrays made by `array`. Needs `using Tempest`; on the GPU, also the kernel
+packages Tempest's plans are to choose among (cuTile, cuBLAS, cuDNN).
+"""
+struct TempestBackend{A, O} <: Backend
+    array::A
+    options::O
+end
+TempestBackend(array = Array; options...) = TempestBackend(array, NamedTuple(options))
+place(b::TempestBackend, x) = b.array(x)
+
+"""
+    ReactantBackend()
+
+`forward!` compiled by Reactant's `@compile`, on Reactant's arrays, which its
+programs write in place. Needs `using Reactant`.
+"""
+struct ReactantBackend <: Backend end
+
+# ── the model ────────────────────────────────────────────────────────────────
+
+"""
+    Model(weights, config; backend = Eager())
+
+The model's weights, the checkpoint's tree as `forward!` reads it, placed as
+`backend` takes them, its `config`, and the programs: what `backend` makes of
+`forward!` for each shape of call, (T, B), the first time a call of that
+shape is made.
+"""
+struct Model{W, C, B <: Backend}
     weights::W
     config::C
-    compiled::Bool
-    measure::Symbol
+    backend::B
     programs::Dict{Tuple{Int, Int}, Any}
 end
 
-Model(weights, config; compiled = true, measure = :none) =
-    Model(weights, config, compiled, measure, Dict{Tuple{Int, Int}, Any}())
+Model(weights, config; backend = Eager()) = Model(weights, config, backend, Dict{Tuple{Int, Int}, Any}())
 
 """
-    load(path; Ctx, array = CuArray, kw...)
+    load(path; Ctx, backend = Eager())
 
 The checkpoint at `path` (a directory or a .gguf) as a [`Model`](@ref) whose
-caches hold `Ctx` positions, its weights copied into arrays of type `array`.
+caches hold `Ctx` positions, its weights placed as `backend` takes them.
 """
-function load(path; Ctx, array = CuArray, kw...)
+function load(path; Ctx, backend = Eager())
     cj, tensors = open_checkpoint(path)
     cfg = config(cj; Ctx)
     # model.jl scores with the embedding: a head of its own is not read.
     cfg.tied || error("$path has a head apart from its embedding, which the model does not read yet")
-    weights = GC.@preserve tensors mapleaves(array, tree(tensors).model.language_model)
-    Model(weights, cfg; kw...)
+    weights = GC.@preserve tensors mapleaves(x -> place(backend, x), tree(tensors).model.language_model)
+    Model(weights, cfg; backend)
 end
 
-# An array of the host's on the weights' device.
+# An array of the host's where the weights are.
 on_device(m::Model, x::AbstractArray) = copyto!(similar(m.weights.embed_tokens.weight, eltype(x), size(x)), x)
 
-# Empty states for B sequences alike the weights: on their device, the
-# caches in their element type (`states` of model.jl).
+# Empty states for B sequences alike the weights: where they are, the caches
+# in their element type (`states` of model.jl).
 states(m::Model, B) = states(m.config, B, m.weights.embed_tokens.weight)
 
 arrays(states) = Iterators.flatten(states)
@@ -69,16 +119,14 @@ end
 """
     forward!(model, states, tokens, positions)
 
-`forward!` of model.jl on the model's weights: compiled for the call's shape,
-or eagerly. `tokens` and `positions` are (T, B) on the weights' device.
+`forward!` of model.jl on the model's weights, as its backend runs a call of
+this shape. `tokens` and `positions` are (T, B), where the weights are.
 """
 function forward!(m::Model, states, tokens, positions)
-    f = m.compiled ? program(m, states, tokens, positions) : forward!
+    f = get!(m.programs, size(tokens)) do
+        program(m.backend, forward!, m.weights, m.config, states, tokens, positions)
+    end
     f(m.weights, m.config, states, tokens, positions)
-end
-
-program(m::Model, states, tokens, positions) = get!(m.programs, size(tokens)) do
-    compile(forward!, m.weights, m.config, states, tokens, positions; measure = m.measure)
 end
 
 # n cut greedily into the sizes, largest first, which must hold 1:
@@ -136,8 +184,8 @@ function generate(m::Model, prompts; max_new, eos = m.config.eos, chunks = (64, 
     stopped(b) = last(outputs[b]) == eos || length(outputs[b]) >= max_new || fed(b) > Ctx
     tokens, positions = on_device(m, zeros(Int32, 1, B)), on_device(m, zeros(Int32, 1, B))
     while !all(stopped, 1:B)
-        copyto!(tokens, last.(outputs))
-        copyto!(positions, min.(fed.(1:B), Ctx))
+        copyto!(tokens, reshape(last.(outputs), 1, B))
+        copyto!(positions, reshape(Int32.(min.(fed.(1:B), Ctx)), 1, B))
         next = Array(forward!(m, batch, tokens, positions))
         for b in 1:B
             stopped(b) || push!(outputs[b], next[b])

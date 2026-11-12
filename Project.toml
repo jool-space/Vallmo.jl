@@ -8,31 +8,27 @@ projects = ["test", "chat", "cli"]
 
 [deps]
 BFloat16s = "ab4f0b2a-ad5b-11e8-123f-65d77653426b"
-CUDACore = "bd0ed864-bdfe-4181-a5ed-ce625a5fdea2"
 Einops = "e3ce28c8-8bfb-4704-8add-e3e7f14b55c9"
 JSON = "682c06a0-de6a-54ab-a142-c8b1cf79cde6"
 Microfloats = "31c70f10-a750-4521-b13c-797315ae2933"
 Mmap = "a63ad114-7e13-5084-954f-fe012c677804"
 Statistics = "10745b16-79ce-11e8-11f9-7d13ad32a3b2"
-Tempest = "aba8ef0c-1387-4c24-84ad-a51c8dc32f50"
-cuBLAS = "182d3088-87b7-4494-8cad-fc6afaa545bc"
-cuDNN = "02a925ec-e4fe-4b08-9a7e-0d78e3d38ccd"
-cuTile = "0dea8319-8c4a-4662-a73d-20234d115b9a"
 
-[sources]
-Tempest = {path = "../Tempest"}
-cuTile = {rev = "main", url = "https://github.com/JuliaGPU/cuTile.jl"}
+[weakdeps]
+Reactant = "3c362404-f566-11ee-1572-e11a4b42c853"
+Tempest = "aba8ef0c-1387-4c24-84ad-a51c8dc32f50"
+
+[extensions]
+VallmoReactantExt = "Reactant"
+VallmoTempestExt = "Tempest"
 
 [compat]
 BFloat16s = "0.6.1"
-CUDACore = "6.4"
 Einops = "0.3"
 JSON = "1.6.1"
 Microfloats = "0.2.2"
 Mmap = "1.11.0"
+Reactant = "0.2"
 Statistics = "1"
 Tempest = "0.1"
-cuBLAS = "6.4"
-cuDNN = "6.4"
-cuTile = "1"
 julia = "1.11"
