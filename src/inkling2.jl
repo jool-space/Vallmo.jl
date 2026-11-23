@@ -6,9 +6,11 @@
 #   config     an `Inkling2.Config`, `config(cj; Ctx)` (checkpoint.jl)
 #   states     one per layer application, in the order they run (the
 #              prelude's, each pass's through the core, the coda's), each of
-#              B sequences: (K, V) each (Dh, Hkv, Ctx, B), and the short
-#              convolutions' last convK - 1 inputs of keys, values, the
-#              attention's output and the MoE's output, (n, convK - 1, B)
+#              B sequences: (K, V) each (Dh, Hkv, L, B), rings of L
+#              positions, Ctx for full attention and the window for a
+#              sliding window's (`ring`); and the short convolutions' last
+#              convK - 1 inputs of keys, values, the attention's output and
+#              the MoE's output, (n, convK - 1, B)
 #
 # The layers are a prelude, a core run `passes` times with shared weights, and
 # a coda. Every pass starts from the prelude's output; each pass after the
@@ -108,12 +110,17 @@ core_layers(cfg) = cfg.core[1]:cfg.core[2]
 applications(cfg) = (core = core_layers(cfg);
     vcat(1:first(core)-1, repeat(core, cfg.passes), last(core)+1:length(cfg.sliding)))
 
+# A layer's cache is a ring: position p is at slot mod(p - 1, L) + 1. A
+# sliding window's holds the window, which is all its queries read.
+ring(cfg, sliding) = sliding ? min(cfg.window, cfg.Ctx) : cfg.Ctx
+
 function states(cfg::Config, B, like::AbstractArray)
-    (; D, Ctx, convK) = cfg
+    (; D, convK) = cfg
     zeroed(dims...) = fill!(similar(like, eltype(like), dims), zero(eltype(like)))
     Tuple(begin
         _, Hkv, Dh = cfg.sliding[l] ? cfg.swa : cfg.full
-        (K = zeroed(Dh, Hkv, Ctx, B), V = zeroed(Dh, Hkv, Ctx, B),
+        L = ring(cfg, cfg.sliding[l])
+        (K = zeroed(Dh, Hkv, L, B), V = zeroed(Dh, Hkv, L, B),
          kconv = zeroed(Dh * Hkv, convK - 1, B), vconv = zeroed(Dh * Hkv, convK - 1, B),
          aconv = zeroed(D, convK - 1, B), mconv = zeroed(D, convK - 1, B))
     end for l in applications(cfg))
@@ -189,12 +196,12 @@ end
 logscale(positions, cfg, T) = 1 .+ cfg.log_alpha .* log.(max.(1, T.(positions) ./ cfg.log_floor))
 
 # Queries, the relative features and the sinks and output gate read the query
-# input; keys and values their own inputs. Keys and values are written into
-# the caches at the tokens' positions; a query reads its cache up to its own
-# position, the sliding-window layers no further back than the window. The
-# score of key c for a query at p carries the bias r · proj[p - c + 1, :] for
-# p - c below the bias's extent, and a sink per query and head takes a share
-# of the softmax's mass for no value.
+# input; keys and values their own inputs. A query reads the keys of the
+# positions up to its own, the sliding-window layers no further back than the
+# window: the cache as the calls before this one left it, then this call's own
+# keys, which are then written into the cache. The score of a key d positions
+# back carries the bias r · proj[d + 1, :] for d below the bias's extent, and
+# a sink per query and head takes a share of the softmax's mass for no value.
 function attention!(state, w, cfg, xq, xk, xv, positions, sliding)
     H, Hkv, Dh = sliding ? cfg.swa : cfg.full
     T = eltype(xq)
@@ -216,28 +223,48 @@ function attention!(state, w, cfg, xq, xk, xv, positions, sliding)
     v = T.(rms(@rearrange(v, "(d h) t b -> d h t b"; d = Dh), cfg.eps))
 
     (; K, V) = state
-    for b in axes(positions, 2)
-        K[:, :, positions[:, b], b:b] = k[:, :, :, b:b]
-        V[:, :, positions[:, b], b:b] = v[:, :, :, b:b]
-    end
+    keys, values = cat(K, k; dims = 3), cat(V, v; dims = 3)
+    distance = vcat(back(K, positions), @rearrange(positions, "t b -> 1 t b") .- @rearrange(positions, "s b -> s 1 b"))
+    write!(K, k, positions)
+    write!(V, v, positions)
 
     extent = size(w.rel_logits_proj.proj, 1)
-    distance = @rearrange(positions, "t b -> 1 t b") .- axes(K, 3)
     profiles = w.rel_logits_proj.proj[clamp.(distance, 0, extent - 1) .+ 1, :]
     bias = @einsum(profiles, @rearrange(r, "e (g h) t b -> e g h t b"; h = Hkv), "c t b e, e g h t b -> c g h t b")
     bias = ifelse.(@rearrange(distance .< extent, "c t b -> c 1 1 t b"), wide(bias), 0.0f0)
 
-    scores = @einsum(K, T.(q), "d h c b, d (g h) t b -> c g h t b") ./ sqrt(Float32(Dh)) .+ bias
-    seen = @rearrange(0 .<= distance .< (sliding ? cfg.window : typemax(Int)), "c t b -> c 1 1 t b")
-    scores = ifelse.(seen, scores, typemin(eltype(scores)))
+    scores = @einsum(keys, T.(q), "d h c b, d (g h) t b -> c g h t b") ./ sqrt(Float32(Dh)) .+ bias
+    # A key is seen from no further back than the window, and is a position
+    # (at least 1): a slot no call has written holds none.
+    seen = 0 .<= distance .< min.(sliding ? cfg.window : typemax(Int), @rearrange(positions, "t b -> 1 t b"))
+    scores = ifelse.(@rearrange(seen, "c t b -> c 1 1 t b"), scores, typemin(eltype(scores)))
     sink = @rearrange(wide(linear(w.attn_sink_proj.weight, xq)), "(g h) t b -> 1 g h t b"; h = Hkv)
     top = max.(@reduce(maximum, scores, "c g h t b -> 1 g h t b"), sink)
     p = exp.(scores .- top)
     p = p ./ (@reduce(sum, p, "c g h t b -> 1 g h t b") .+ exp.(sink .- top))
-    o = @einsum(V, p, "d h c b, c g h t b -> d (g h) t b")
+    o = @einsum(values, p, "d h c b, c g h t b -> d (g h) t b")
 
     gate = sigmoid.(linear(w.gate_attn.weight, xq))
     linear(w.wo_ud.weight, T.(@rearrange(o, "d h t b -> (d h) t b") .* gate))
+end
+
+# How far back from each query at p (positions (t, b)) the position each
+# slot of a ring of L holds is, (L, t, b), as the calls before left it: the
+# latest q before the call's first position whose slot it is.
+function back(cache, positions)
+    L = size(cache, 3)
+    before = @rearrange(positions[1:1, :] .- 1, "1 b -> 1 1 b")
+    @rearrange(positions, "t b -> 1 t b") .- (before .- mod.(before .- axes(cache, 3), L))
+end
+
+# The call's keys or values into the ring at their positions' slots, each
+# sequence at its own; of a call longer than the ring, its last L.
+function write!(cache, x, positions)
+    L, n = size(cache, 3), size(x, 3)
+    kept = max(1, n - L + 1):n
+    for b in axes(positions, 2)
+        cache[:, :, mod.(positions[kept, b] .- 1, L) .+ 1, b:b] = x[:, :, kept, b:b]
+    end
 end
 
 # ── mixture of experts ───────────────────────────────────────────────────────
