@@ -211,6 +211,7 @@ end
 # The model is held to itself with nothing of Vallmo loaded, and the engine
 # to the model: each in a module of its own.
 module ModelTests include("model.jl") end
+module InklingTests include("inkling2.jl") end
 module EngineTests
 include("engine.jl")
 include("tempest.jl")

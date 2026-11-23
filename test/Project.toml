@@ -1,6 +1,7 @@
 [deps]
 BFloat16s = "ab4f0b2a-ad5b-11e8-123f-65d77653426b"
 Einops = "e3ce28c8-8bfb-4704-8add-e3e7f14b55c9"
+Microfloats = "31c70f10-a750-4521-b13c-797315ae2933"
 Random = "9a3f8284-a2c9-5f02-9a11-845980a1fd5c"
 Statistics = "10745b16-79ce-11e8-11f9-7d13ad32a3b2"
 Tempest = "aba8ef0c-1387-4c24-84ad-a51c8dc32f50"

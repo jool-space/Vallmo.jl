@@ -98,9 +98,15 @@ caches hold `Ctx` positions, its weights placed as `backend` takes them.
 function load(path; Ctx, backend = Eager())
     cj, tensors = open_checkpoint(path)
     cfg = config(cj; Ctx)
-    weights = GC.@preserve tensors mapleaves(x -> place(backend, x), model_weights(tensors, cfg))
+    weights = GC.@preserve tensors mapleaves(x -> placed(backend, x), model_weights(tensors, cfg))
     Model(weights, cfg; backend)
 end
+
+# A leaf of the weights as the backend holds it; a block-scaled one is placed
+# as stored and made dense there (microscaling.jl), so its dense values are
+# the only copy held.
+placed(b::Backend, x) = place(b, x)
+placed(b::Backend, q::BlockScaled) = dense(mapstored(x -> place(b, x), q))
 
 # An array of the host's where the weights are: tokens and positions.
 on_device(m::Model, x::AbstractArray) = copyto!(similar(embedding(m.weights, m.config), eltype(x), size(x)), x)

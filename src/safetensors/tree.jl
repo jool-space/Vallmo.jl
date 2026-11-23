@@ -50,7 +50,7 @@ end
 # The tree with `f` applied to each leaf, as in moving every array to a
 # device: `mapleaves(CuArray, t)`.
 mapleaves(f, t::Tree) = Tree(map(x -> mapleaves(f, x), getfield(t, :fields)))
-mapleaves(f, v::Vector{<:Tree}) = [mapleaves(f, x) for x in v]
+mapleaves(f, v::Vector{<:Union{Tree, AbstractArray}}) = [mapleaves(f, x) for x in v]
 mapleaves(f, x) = f(x)
 
 # ── printing ─────────────────────────────────────────────────────────────────

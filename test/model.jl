@@ -12,6 +12,7 @@ using Test
 using Random
 
 include("../src/safetensors/tree.jl")
+include("../src/microscaling.jl")
 include("../src/checkpoint.jl")
 include("../src/model.jl")
 include("tiny.jl")

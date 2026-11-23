@@ -25,7 +25,7 @@
 module Inkling2
 
 using Einops
-import ..wide, ..sigmoid, ..linear, ..rms, ..tree
+import ..wide, ..sigmoid, ..linear, ..rms, ..tree, ..Tree, ..stored
 import ..forward!, ..states, ..model_weights, ..embedding
 
 Base.@kwdef struct Config
@@ -350,16 +350,15 @@ end
 # ── the checkpoint ───────────────────────────────────────────────────────────
 
 # The model's weights among a checkpoint's tensors: the language model's,
-# each layer's experts dequantized where the checkpoint quantizes them.
+# each layer's experts as stored, block-scaled (NVFP4 in the real checkpoint's
+# first 20 layers, MXFP8 in its last 4) or dense, their dense values in the
+# checkpoint's own type.
 function model_weights(tensors, cfg::Config)
     llm = tree(tensors).model.llm
-    layers = [merge(l, (; mlp = merge(l.mlp, (; experts = dequantized(l.mlp.experts))))) for l in llm.layers]
+    T = eltype(llm.embed.weight)
+    experts(e) = Tree((; w13_weight = stored(e, :w13_weight, T), w2_weight = stored(e, :w2_weight, T)))
+    layers = [merge(l, (; mlp = merge(l.mlp, (; experts = experts(l.mlp.experts))))) for l in llm.layers]
     merge(llm, (; layers))
 end
-
-# The experts as dense arrays. The real checkpoint's are NVFP4 and MXFP8 with
-# block scales beside them, which are not read yet.
-dequantized(experts) = :w13_weight_scale in propertynames(experts) ?
-    error("the experts are quantized, which the loader does not dequantize yet") : experts
 
 end

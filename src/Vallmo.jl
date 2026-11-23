@@ -5,6 +5,7 @@ module Vallmo
 include("safetensors/safetensors.jl")
 include("gguf/gguf.jl")
 include("gguf/llamacpp.jl")
+include("microscaling.jl")
 include("checkpoint.jl")
 public safetensors, GGUF, open_checkpoint, config
 
