@@ -38,6 +38,22 @@ never = Int32(0)    # an eos no token is
         end
     end
 
+    @testset "a prompt prefilled in two parts, the second from the first's end" begin
+        p = [prompts[1]; prompts[3]]
+        whole = Vallmo.states(m, 1)
+        token = Vallmo.prefill!(m, whole, p; chunks = (4, 1))
+        parts = Vallmo.states(m, 1)
+        Vallmo.prefill!(m, parts, p[1:7]; chunks = (4, 1))
+        @test Vallmo.prefill!(m, parts, p[8:end]; from = 7, chunks = (4, 1)) == token
+        @test all(collect(Vallmo.arrays(parts)) .≈ collect(Vallmo.arrays(whole)))
+    end
+
+    @testset "generate given f calls it with each new token as it is made" begin
+        seen = Tuple{Int, Int32}[]
+        @test Vallmo.generate((b, t) -> push!(seen, (b, t)), m, prompts; max_new = 3, eos = never) === nothing
+        @test [last.(filter(s -> first(s) == b, seen)) for b in 1:3] == Vallmo.generate(m, prompts; max_new = 3, eos = never)
+    end
+
     @testset "a sequence stops at eos, at max_new, and when its cache is full" begin
         ahead = Vallmo.generate(m, prompts; max_new = 6, eos = never)
         eos = ahead[1][3]

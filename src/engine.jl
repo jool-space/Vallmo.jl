@@ -147,16 +147,19 @@ function chunked(n, sizes)
 end
 
 """
-    prefill!(model, states, prompt; chunks = (64, 16, 1)) -> token
+    prefill!(model, states, prompt; from = 0, chunks = (64, 16, 1)) -> token
 
-A prompt of one sequence into its `states` (of one sequence, empty), in
-chunks of the sizes given, each a program; returns the token after it.
+A prompt of one sequence into its `states` (of one sequence), at positions
+`from + 1` on, in chunks of the sizes given, each a program; returns the
+token after it. From 0 the states are to be empty; from `n` they are to hold
+the sequence's first `n` tokens, and the prompt goes on from there.
 """
-function prefill!(m::Model, states, prompt; chunks = (64, 16, 1))
+function prefill!(m::Model, states, prompt; from = 0, chunks = (64, 16, 1))
+    from + length(prompt) <= m.config.Ctx || throw(ArgumentError("$from + $(length(prompt)) tokens do not fit Ctx = $(m.config.Ctx)"))
     at, next = 0, nothing
     for T in chunked(length(prompt), chunks)
         tokens = on_device(m, reshape(Int32.(prompt[at+1:at+T]), T, 1))
-        positions = on_device(m, reshape(Int32.(at+1:at+T), T, 1))
+        positions = on_device(m, reshape(Int32.(from+at+1:from+at+T), T, 1))
         next = forward!(m, states, tokens, positions)
         at += T
     end
@@ -186,30 +189,52 @@ function prefill(m::Model, prompts; chunks = (64, 16, 1))
 end
 
 """
-    generate(model, prompts; max_new, eos = model.config.eos, chunks = (64, 16, 1))
+    decode!(f, model, states, next, fed; max_new, eos = model.config.eos)
 
-Greedy continuations of `prompts`, each a vector of 1-based token ids,
-decoded together as one batch: a vector of each sequence's new tokens. A
-sequence stops at `eos`, which it keeps as its last token, at `max_new`
-tokens, or when its cache is full; one that has stopped steps on with the
-batch, its tokens no longer kept, until every sequence has stopped.
+Greedy decoding of a batch whose `states` hold, for each sequence b, its
+first `fed[b]` tokens, and whose next token is `next[b]`: `f(b, token)` is
+called with each sequence's new tokens, `next[b]` first. A sequence stops at
+`eos`, which it keeps as its last token, at `max_new` tokens, or when its
+cache is full; one that has stopped steps on with the batch, `f` no longer
+called for it, until every sequence has stopped.
 """
-function generate(m::Model, prompts; max_new, eos = m.config.eos, chunks = (64, 16, 1))
-    B, Ctx = length(prompts), m.config.Ctx
-    batch, next = prefill(m, prompts; chunks)
-    outputs = [[t] for t in next]
-
-    # A sequence's last token is its token number `fed`, at that position.
-    fed(b) = length(prompts[b]) + length(outputs[b])
-    stopped(b) = last(outputs[b]) == eos || length(outputs[b]) >= max_new || fed(b) > Ctx
+function decode!(f, m::Model, states, next, fed; max_new, eos = m.config.eos)
+    B, Ctx = length(next), m.config.Ctx
+    last, new = collect(Int32, next), ones(Int, B)
+    foreach(b -> f(b, last[b]), 1:B)
+    # A sequence's last token is its token number `at(b)`, at that position.
+    at(b) = fed[b] + new[b]
+    stopped(b) = last[b] == eos || new[b] >= max_new || at(b) > Ctx
     tokens, positions = on_device(m, zeros(Int32, 1, B)), on_device(m, zeros(Int32, 1, B))
     while !all(stopped, 1:B)
-        copyto!(tokens, reshape(last.(outputs), 1, B))
-        copyto!(positions, reshape(Int32.(min.(fed.(1:B), Ctx)), 1, B))
-        next = Array(forward!(m, batch, tokens, positions))
+        copyto!(tokens, reshape(last, 1, B))
+        copyto!(positions, reshape(Int32.(min.(at.(1:B), Ctx)), 1, B))
+        out = Array(forward!(m, states, tokens, positions))
         for b in 1:B
-            stopped(b) || push!(outputs[b], next[b])
+            stopped(b) && continue
+            last[b], new[b] = out[b], new[b] + 1
+            f(b, last[b])
         end
     end
+    states
+end
+
+"""
+    generate([f,] model, prompts; max_new, eos = model.config.eos, chunks = (64, 16, 1))
+
+Greedy continuations of `prompts`, each a vector of 1-based token ids,
+decoded together as one batch ([`decode!`](@ref)): a vector of each
+sequence's new tokens, or, given `f`, `f(b, token)` called with each new
+token of sequence b as it is made.
+"""
+function generate(f, m::Model, prompts; max_new, eos = m.config.eos, chunks = (64, 16, 1))
+    batch, next = prefill(m, prompts; chunks)
+    decode!(f, m, batch, next, length.(prompts); max_new, eos)
+    nothing
+end
+
+function generate(m::Model, prompts; kw...)
+    outputs = [Int32[] for _ in prompts]
+    generate((b, token) -> push!(outputs[b], token), m, prompts; kw...)
     outputs
 end
