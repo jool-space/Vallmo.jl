@@ -115,6 +115,10 @@ function respond_json(http, status, obj)
     return
 end
 
+# The worker's account of a request, which both responses carry as `vallmo`:
+# the prompt's tokens, how many the prefix cache held, and the timings.
+account(T, done) = (; prompt_tokens = T, done.reused, done.timing.prefill_s, done.timing.tok_s)
+
 function handle_chat(http, st)
     body = JSON.parse(String(read(http)))
     # The model's family renders the chat as its template does; the request's
@@ -151,13 +155,13 @@ function handle_chat(http, st)
             model = st.model_id,
             choices = [(; index = 0, delta, finish_reason = finish)])
         sse(chunk((; role = "assistant", content = ""), nothing))
-        finish = "stop"
+        finish, vallmo = "stop", (;)
         for (kind, payload) in out
             kind === :delta && sse(chunk((; content = payload), nothing))
-            kind === :done && (finish = payload.finish)
+            kind === :done && ((finish, vallmo) = (payload.finish, account(T, payload)))
             kind === :error && sse((; error = (; message = payload)))
         end
-        sse(chunk((;), finish))
+        sse(merge(chunk((;), finish), (; vallmo)))
         write(http, "data: [DONE]\n\n")
     else
         parts = String[]
@@ -167,8 +171,7 @@ function handle_chat(http, st)
             kind === :delta && push!(parts, payload)
             kind === :done && begin
                 finish, completion_tokens = payload.finish, payload.completion_tokens
-                vallmo = (; payload.reused, prefill_s = payload.timing.prefill_s,
-                    tok_s = payload.timing.tok_s)
+                vallmo = account(T, payload)
             end
             kind === :error && return respond_json(http, 500,
                 (; error = (; message = payload)))
