@@ -55,7 +55,9 @@ Base.@kwdef struct Config
     HvL::Int
     convK::Int
     inter::Int
-    layer_types::Vector{String}
+    # A config is constants: a compiler takes an array among a call's
+    # arguments for an input it traces.
+    layer_types::Tuple{Vararg{String}}
     tied::Bool
     eos::Int32
     Ctx::Int
@@ -79,7 +81,7 @@ function config(cj; Ctx)
         HvL = Int(tc["linear_num_value_heads"]),
         convK = Int(tc["linear_conv_kernel_dim"]),
         inter = Int(tc["intermediate_size"]),
-        layer_types = String.(tc["layer_types"]),
+        layer_types = Tuple(String.(tc["layer_types"])),
         tied,
         eos = Int32(tc["eos_token_id"] + 1),
         Ctx,

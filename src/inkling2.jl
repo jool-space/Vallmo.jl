@@ -28,6 +28,9 @@ using Einops
 import ..wide, ..sigmoid, ..linear, ..rms, ..tree, ..Tree, ..stored
 import ..forward!, ..states, ..model_weights, ..embedding
 
+# A config is constants, every field a number or a tuple of them: a compiler
+# takes an array among a call's arguments, a config's fields too, for an
+# input it traces.
 Base.@kwdef struct Config
     D::Int
     eps::Float32
@@ -50,8 +53,10 @@ Base.@kwdef struct Config
     up_cap::Float32
     logit_cap::Float32
     vocab::Int
-    sliding::Vector{Bool}
-    core::UnitRange{Int}
+    # each physical layer: is its attention a sliding window's
+    sliding::Tuple{Vararg{Bool}}
+    # the core's first and last physical layer
+    core::NTuple{2, Int}
     passes::Int
     eos::Int32
     Ctx::Int
@@ -83,8 +88,8 @@ function config(cj; Ctx)
         up_cap = Float32(tc["mlp_up_softcap"]),
         logit_cap = Float32(tc["final_logit_softcapping"]),
         vocab = Int(tc["unpadded_vocab_size"]),
-        sliding = [(i - 1) in local_ids for i in 1:L],
-        core = Int(loop["core_start"])+1:Int(loop["core_end"]),
+        sliding = ntuple(i -> (i - 1) in local_ids, L),
+        core = (Int(loop["core_start"]) + 1, Int(loop["core_end"])),
         passes = Int(loop["num_passes"]),
         eos = Int32(cj["eos_token_id"] + 1),
         Ctx,
@@ -94,7 +99,9 @@ end
 embedding(w, ::Config) = w.embed.weight
 
 # The physical layer of each layer application, in the order they run.
-applications(cfg) = vcat(1:first(cfg.core)-1, repeat(cfg.core, cfg.passes), last(cfg.core)+1:length(cfg.sliding))
+core_layers(cfg) = cfg.core[1]:cfg.core[2]
+applications(cfg) = (core = core_layers(cfg);
+    vcat(1:first(core)-1, repeat(core, cfg.passes), last(core)+1:length(cfg.sliding)))
 
 function states(cfg::Config, B, like::AbstractArray)
     (; D, Ctx, convK) = cfg
@@ -303,7 +310,8 @@ end
 # The residual stream after every token, x (D, T, B) in the weights' type,
 # mixed over its depth and normed.
 function trunk!(w, cfg, states, tokens, positions)
-    (; eps, core, block) = cfg
+    (; eps, block) = cfg
+    core = core_layers(cfg)
     x = rmsnorm(w.embed.weight[:, tokens], w.embed_norm.weight, eps)
     blocks = ()
     step = 0
