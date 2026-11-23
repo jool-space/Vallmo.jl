@@ -275,14 +275,14 @@ function serve(args::AbstractVector{<:AbstractString})
     @info "model loaded" seconds = round(t; digits = 1)
 
     # Warm before listening: each call shape the engine makes is a program
-    # its backend prepares the first time it is called, so a prompt of
-    # 64 + 16 + 1 tokens and a decode step prepare every one of them here,
+    # its backend prepares the first time it is called, so a prompt of one
+    # chunk of each size and a decode step prepare every one of them here,
     # not on the first request.
-    @info "preparing the programs (prefill chunks of 64, 16 and 1, decode)…"
+    @info "preparing the programs (prefill chunks of $(join(model.chunks, ", ")), decode)…"
     t = @elapsed Base.invokelatest() do
         s = Vallmo.states(model, 1)
-        next = Vallmo.prefill!(model, s, fill(Int32(5), 64 + 16 + 1))
-        Vallmo.decode!((_, _) -> nothing, model, s, [next], [81]; max_new = 2, eos = Int32(0))
+        next = Vallmo.prefill!(model, s, fill(Int32(5), sum(model.chunks)))
+        Vallmo.decode!((_, _) -> nothing, model, s, [next], [sum(model.chunks)]; max_new = 2, eos = Int32(0))
         Vallmo.synchronize(model.backend, s)
     end
     @info "programs ready" seconds = round(t; digits = 1)

@@ -26,7 +26,7 @@ module Inkling2
 
 using Einops
 import ..wide, ..sigmoid, ..linear, ..rms, ..tree, ..Tree, ..stored
-import ..forward!, ..states, ..model_weights, ..embedding
+import ..forward!, ..states, ..model_weights, ..embedding, ..prefill_chunks
 
 # A config is constants, every field a number or a tuple of them: a compiler
 # takes an array among a call's arguments, a config's fields too, for an
@@ -97,6 +97,11 @@ function config(cj; Ctx)
 end
 
 embedding(w, ::Config) = w.embed.weight
+
+# Each token of a call gathers its own experts' weights (`moe`), so a chunk
+# of 64 costs four of 16 (560 ms a 16 through Tempest on the GB10) and
+# prepares longer: 16 is the longest worth a program.
+prefill_chunks(::Config) = (16, 1)
 
 # The physical layer of each layer application, in the order they run.
 core_layers(cfg) = cfg.core[1]:cfg.core[2]

@@ -40,6 +40,11 @@ function states end
 function model_weights end
 function embedding end
 
+# The prompt lengths the engine prefills a sequence in, a call each, longest
+# first and ending in 1; a family whose cost a token does not fall with a
+# longer call says shorter ones.
+prefill_chunks(config) = (64, 16, 1)
+
 # Numerics, as one rule: what is held in memory and what a product reads
 # are in the weights' element type (the residual stream and what its norms
 # return, the caches and the conv state, a projection's input), and the

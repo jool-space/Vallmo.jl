@@ -73,33 +73,36 @@ struct ReactantBackend <: Backend end
 # ── the model ────────────────────────────────────────────────────────────────
 
 """
-    Model(weights, config; backend = Eager())
+    Model(weights, config; backend = Eager(), chunks = prefill_chunks(config))
 
 The model's weights, the checkpoint's tree as `forward!` reads it, placed as
-`backend` takes them, its `config`, and the programs: what `backend` makes of
-`forward!` for each shape of call, (T, B), the first time a call of that
+`backend` takes them, its `config`, the prompt lengths it prefills in
+(`chunks`, its family's by default), and the programs: what `backend` makes
+of `forward!` for each shape of call, (T, B), the first time a call of that
 shape is made.
 """
 struct Model{W, C, B <: Backend}
     weights::W
     config::C
     backend::B
+    chunks::Tuple{Vararg{Int}}
     programs::Dict{Tuple{Int, Int}, Any}
 end
 
-Model(weights, config; backend = Eager()) = Model(weights, config, backend, Dict{Tuple{Int, Int}, Any}())
+Model(weights, config; backend = Eager(), chunks = prefill_chunks(config)) =
+    Model(weights, config, backend, Tuple(chunks), Dict{Tuple{Int, Int}, Any}())
 
 """
-    load(path; Ctx, backend = Eager())
+    load(path; Ctx, backend = Eager(), chunks = prefill_chunks(config))
 
 The checkpoint at `path` (a directory or a .gguf) as a [`Model`](@ref) whose
 caches hold `Ctx` positions, its weights placed as `backend` takes them.
 """
-function load(path; Ctx, backend = Eager())
+function load(path; Ctx, backend = Eager(), chunks = nothing)
     cj, tensors = open_checkpoint(path)
     cfg = config(cj; Ctx)
     weights = GC.@preserve tensors mapleaves(x -> placed(backend, x), model_weights(tensors, cfg))
-    Model(weights, cfg; backend)
+    Model(weights, cfg; backend, chunks = something(chunks, prefill_chunks(cfg)))
 end
 
 # A leaf of the weights as the backend holds it; a block-scaled one is placed
@@ -151,14 +154,14 @@ function chunked(n, sizes)
 end
 
 """
-    prefill!(model, states, prompt; from = 0, chunks = (64, 16, 1)) -> token
+    prefill!(model, states, prompt; from = 0, chunks = model.chunks) -> token
 
 A prompt of one sequence into its `states` (of one sequence), at positions
 `from + 1` on, in chunks of the sizes given, each a program; returns the
 token after it. From 0 the states are to be empty; from `n` they are to hold
 the sequence's first `n` tokens, and the prompt goes on from there.
 """
-function prefill!(m::Model, states, prompt; from = 0, chunks = (64, 16, 1))
+function prefill!(m::Model, states, prompt; from = 0, chunks = m.chunks)
     from + length(prompt) <= m.config.Ctx || throw(ArgumentError("$from + $(length(prompt)) tokens do not fit Ctx = $(m.config.Ctx)"))
     at, next = 0, nothing
     for T in chunked(length(prompt), chunks)
@@ -171,14 +174,14 @@ function prefill!(m::Model, states, prompt; from = 0, chunks = (64, 16, 1))
 end
 
 """
-    prefill(model, prompts; chunks = (64, 16, 1)) -> (states, tokens)
+    prefill(model, prompts; chunks = model.chunks) -> (states, tokens)
 
 The states of a batch, one sequence for each of `prompts` (vectors of 1-based
 token ids), after its prompt, and the token after each. Each prompt is
 prefilled alone, in chunks, into states of one sequence, then set into the
 batch's.
 """
-function prefill(m::Model, prompts; chunks = (64, 16, 1))
+function prefill(m::Model, prompts; chunks = m.chunks)
     B, Ctx = length(prompts), m.config.Ctx
     all(p -> 1 <= length(p) <= Ctx, prompts) || throw(ArgumentError("each prompt must hold 1 to Ctx = $Ctx tokens"))
     batch = states(m, B)
@@ -224,14 +227,14 @@ function decode!(f, m::Model, states, next, fed; max_new, eos = m.config.eos)
 end
 
 """
-    generate([f,] model, prompts; max_new, eos = model.config.eos, chunks = (64, 16, 1))
+    generate([f,] model, prompts; max_new, eos = model.config.eos, chunks = model.chunks)
 
 Greedy continuations of `prompts`, each a vector of 1-based token ids,
 decoded together as one batch ([`decode!`](@ref)): a vector of each
 sequence's new tokens, or, given `f`, `f(b, token)` called with each new
 token of sequence b as it is made.
 """
-function generate(f, m::Model, prompts; max_new, eos = m.config.eos, chunks = (64, 16, 1))
+function generate(f, m::Model, prompts; max_new, eos = m.config.eos, chunks = m.chunks)
     batch, next = prefill(m, prompts; chunks)
     decode!(f, m, batch, next, length.(prompts); max_new, eos)
     nothing
