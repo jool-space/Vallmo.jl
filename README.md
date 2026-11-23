@@ -11,7 +11,7 @@ compiled by Tempest or Reactant, or run as it is.
   - `engine.jl`: `Vallmo.Model` holds the weights and, for each shape of call, what a backend makes of `forward!`; `Vallmo.generate` prefills prompts in chunks and decodes them together, greedily. The engine names no compiler: the eager backend runs `forward!` as it is, and Tempest and Reactant are package extensions (`ext/`), loaded with their package.
   - Zero-copy, mmap-backed loaders for safetensors checkpoints (sharded or not) and GGUF files, with a llama.cpp-convention GGUF adapter that maps unsloth-style BF16 GGUFs back onto the HF layout.
 - **`chat/`** — Poppy, a server-agnostic chat TUI for any `/v1/chat/completions` endpoint. A poppy blooms in the terminal while the model streams.
-- **`cli/`** — the `vallmo` app: `vallmo chat` opens Poppy with the Vallmo persona. `vallmo serve` ran the previous engine's server and does not run on this one.
+- **`cli/`** — the `vallmo` app: `vallmo chat` opens Poppy with the Vallmo persona. `vallmo serve` is `/v1/chat/completions` over the engine (`cli/src/server.jl`): one worker, greedy, streamed, with a one-conversation prefix cache; `--backend` is `tempest` (the default), `reactant`, `eager` (CUDA) or `cpu`, its packages loaded only when serving.
 
 ## Requirements
 

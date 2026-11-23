@@ -3,14 +3,14 @@
 
 The `vallmo` command — Julia app (1.12) tying the twins together:
 Poppy (the server-agnostic chat TUI) opened with the Vallmo persona,
-and Vallmo's server (Qwen3.5 on the jool stack).
+and Vallmo's server (Qwen3.5 compiled by a backend: Tempest by default).
 
     vallmo chat  [--url …]
-    vallmo serve [--model …] [--tokenizer …] [--host …] [--port …] [--ctx …] [--max-new …]
+    vallmo serve [--model …] [--backend …] [--tokenizer …] [--host …] [--port …] [--ctx …] [--max-new …]
 
 `chat` is the default command and loads only Poppy's TUI stack; `serve`
-lazily imports Vallmo (and the CUDA stack with it), so the client stays
-snappy and runs on GPU-less machines.
+lazily imports its backend's packages (the device stack with them), so the
+client stays snappy and runs on GPU-less machines.
 """
 module VallmoCLI
 
@@ -25,9 +25,11 @@ vallmo — Qwen3.5 on the jool stack: server and chat client
       Settings live in-chat: type `/` for fuzzy-matched commands
       (/fade, /theme, /url, /model, /maxtokens, /clear) with live preview.
 
-  vallmo serve [--model HF_MODEL_DIR|model.gguf] [--tokenizer tokenizer.json]
-               [--host 127.0.0.1] [--port 8080] [--ctx 4096] [--max-new 2048]
-      /v1/chat/completions over captured decode with prefix caching.
+  vallmo serve [--model HF_MODEL_DIR|model.gguf] [--backend tempest]
+               [--tokenizer tokenizer.json] [--host 127.0.0.1] [--port 8080]
+               [--ctx 4096] [--max-new 2048]
+      /v1/chat/completions over the model as --backend compiles it
+      (tempest, reactant, eager on CUDA, cpu), with prefix caching.
 
   vallmo help
 """
@@ -59,13 +61,10 @@ function chat_cmd(args)
     return 0
 end
 
+include("server.jl")
+
 function serve_cmd(args)
-    @eval import Vallmo         # the CUDA stack comes with it
-    # Resolve the binding via invokelatest: naming `Vallmo` directly
-    # reads the global in this function's (pre-import) world, which
-    # 1.12 warns on and later versions will error on.
-    V = Base.invokelatest(getglobal, @__MODULE__, :Vallmo)
-    Base.invokelatest(V.serve, args)
+    serve(args)
     return 0
 end
 
