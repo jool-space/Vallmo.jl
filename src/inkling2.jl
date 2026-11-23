@@ -1,0 +1,365 @@
+# inkling2.jl — Inkling 2 Loop (Thinking Machines) as array code, under the
+# contract of model.jl. The reference is transformers' `modeling_inkling2_loop`.
+#
+#   weights    the checkpoint's own tree, `tree(st).model.llm`, its quantized
+#              experts dequantized (`model_weights`)
+#   config     an `Inkling2.Config`, `config(cj; Ctx)` (checkpoint.jl)
+#   states     one per layer application, in the order they run (the
+#              prelude's, each pass's through the core, the coda's), each of
+#              B sequences: (K, V) each (Dh, Hkv, Ctx, B), and the short
+#              convolutions' last convK - 1 inputs of keys, values, the
+#              attention's output and the MoE's output, (n, convK - 1, B)
+#
+# The layers are a prelude, a core run `passes` times with shared weights, and
+# a coda. Every pass starts from the prelude's output; each pass after the
+# first reads messages from the one before it. There is no rotary embedding:
+# a relative-position bias carries positions. The residual stream is kept in
+# blocks of `block` layer applications: the first layer of a block archives
+# the stream and starts a new one, and every sublayer reads an attention over
+# depth, the archived blocks and the stream.
+#
+# Axes, by the letters the patterns use: as Qwen35's, and `n` the blocks of
+# the depth attention, `e` experts or the relative bias's features, `k` the
+# chosen experts or a convolution's lags.
+
+module Inkling2
+
+using Einops
+import ..wide, ..sigmoid, ..linear, ..rms, ..tree
+import ..forward!, ..states, ..model_weights, ..embedding
+
+Base.@kwdef struct Config
+    D::Int
+    eps::Float32
+    # (H, Hkv, Dh) of the full-attention and of the sliding-window layers
+    full::NTuple{3, Int}
+    swa::NTuple{3, Int}
+    window::Int
+    d_rel::Int
+    rel_extent::Int
+    qk_clip::Float32
+    rel_clip::Float32
+    log_floor::Float32
+    log_alpha::Float32
+    convK::Int
+    block::Int
+    experts::Int
+    chosen::Int
+    route_scale::Float32
+    gate_cap::Float32
+    up_cap::Float32
+    logit_cap::Float32
+    vocab::Int
+    sliding::Vector{Bool}
+    core::UnitRange{Int}
+    passes::Int
+    eos::Int32
+    Ctx::Int
+end
+
+function config(cj; Ctx)
+    tc = cj["text_config"]
+    loop = tc["loop_config"]
+    L = Int(tc["num_hidden_layers"])
+    local_ids = Set(Int.(tc["local_layer_ids"]))
+    Config(;
+        D = Int(tc["hidden_size"]),
+        eps = Float32(tc["rms_norm_eps"]),
+        full = (Int(tc["num_attention_heads"]), Int(tc["num_key_value_heads"]), Int(tc["head_dim"])),
+        swa = (Int(tc["swa_num_attention_heads"]), Int(tc["swa_num_key_value_heads"]), Int(tc["swa_head_dim"])),
+        window = Int(tc["sliding_window_size"]),
+        d_rel = Int(tc["d_rel"]),
+        rel_extent = Int(tc["rel_extent"]),
+        qk_clip = Float32(tc["qk_l2_clip_threshold"]),
+        rel_clip = Float32(tc["rel_l2_clip_threshold"]),
+        log_floor = Float32(tc["log_scaling_n_floor"]),
+        log_alpha = Float32(tc["log_scaling_alpha"]),
+        convK = Int(tc["sconv_kernel_size"]),
+        block = Int(tc["n_layers_per_attn_res_block"]),
+        experts = Int(tc["n_routed_experts"]),
+        chosen = Int(tc["num_experts_per_tok"]),
+        route_scale = Float32(tc["route_scale"]),
+        gate_cap = Float32(tc["mlp_gate_softcap"]),
+        up_cap = Float32(tc["mlp_up_softcap"]),
+        logit_cap = Float32(tc["final_logit_softcapping"]),
+        vocab = Int(tc["unpadded_vocab_size"]),
+        sliding = [(i - 1) in local_ids for i in 1:L],
+        core = Int(loop["core_start"])+1:Int(loop["core_end"]),
+        passes = Int(loop["num_passes"]),
+        eos = Int32(cj["eos_token_id"] + 1),
+        Ctx,
+    )
+end
+
+embedding(w, ::Config) = w.embed.weight
+
+# The physical layer of each layer application, in the order they run.
+applications(cfg) = vcat(1:first(cfg.core)-1, repeat(cfg.core, cfg.passes), last(cfg.core)+1:length(cfg.sliding))
+
+function states(cfg::Config, B, like::AbstractArray)
+    (; D, Ctx, convK) = cfg
+    zeroed(dims...) = fill!(similar(like, eltype(like), dims), zero(eltype(like)))
+    Tuple(begin
+        _, Hkv, Dh = cfg.sliding[l] ? cfg.swa : cfg.full
+        (K = zeroed(Dh, Hkv, Ctx, B), V = zeroed(Dh, Hkv, Ctx, B),
+         kconv = zeroed(Dh * Hkv, convK - 1, B), vconv = zeroed(Dh * Hkv, convK - 1, B),
+         aconv = zeroed(D, convK - 1, B), mconv = zeroed(D, convK - 1, B))
+    end for l in applications(cfg))
+end
+
+# Inkling's norm weighs by w.
+rmsnorm(x, w, eps) = eltype(w).(rms(x, eps) .* wide(w))
+softcap(x, cap) = cap * tanh(wide(x) / cap)
+
+# The products the reference keeps in Float32 though their weights are
+# stored narrower: the router and the controllers' gates.
+linear32(W, x) = @einsum(wide(W), wide(x), "i o, i ... -> o ...")
+
+# Each head scaled down to length `threshold` where it is longer.
+clip(x, threshold) = (y = wide(x); y .* min.(1, threshold ./ (sqrt.(@reduce(sum, abs2.(y), "d ... -> 1 ...")) .+ 1.0f-6)))
+
+# ── attention over depth ─────────────────────────────────────────────────────
+
+# The blocks and the stream x, each at unit root mean square, mixed by a
+# softmax over them against each of the queries (D, n): (D, n, T, B), Float32.
+function depth(blocks, x, queries, eps)
+    S = rms(stack((blocks..., x); dims = 2), eps)
+    q = reshape(wide(queries), size(queries, 1), :)
+    scores = @einsum(q, S, "d n, d m t b -> m n t b") ./ sqrt(Float32(size(S, 1)))
+    p = exp.(scores .- @reduce(maximum, scores, "m n t b -> 1 n t b"))
+    p = p ./ @reduce(sum, p, "m n t b -> 1 n t b")
+    @einsum(S, p, "d m t b, m n t b -> d n t b")
+end
+
+# A pass's message mixed into a layer's input: x kept by 1 - forget and the
+# message added by gain, both gated on x and the message at unit size.
+function control(c, x, message, eps)
+    g = linear(c.down_weight, vcat(rms(x, eps), rms(message, eps)))
+    forget = tanh.(linear32(c.forget_weight, g))
+    gain = tanh.(linear32(c.gain_weight, g))
+    (1 .- forget) .* wide(x) .+ gain .* wide(message)
+end
+
+# ── short convolutions ───────────────────────────────────────────────────────
+
+# x (n, T, B) after the history's convK - 1 inputs, by lag: (n, k, T, B), lag
+# k - 1 at k; the history is left holding the last convK - 1 inputs.
+function lagged!(history, x)
+    K = size(history, 2) + 1
+    T = size(x, 2)
+    inputs = hcat(history, x)
+    history .= inputs[:, end-K+2:end, :]
+    stack((inputs[:, K-k+1:K-k+T, :] for k in 1:K); dims = 2)
+end
+
+# conv1d's taps (convK, 1, n) run oldest first; by lag they are reversed.
+function convolve!(history, weight, x)
+    taps = @rearrange(wide(weight), "k 1 n -> n k")[:, end:-1:1]
+    y = @einsum(taps, wide(lagged!(history, x)), "n k, n k t b -> n t b")
+    eltype(x).((y .+ wide(x)) ./ sqrt(eltype(y)(size(taps, 2) + 1)))
+end
+
+# Taps of each head and token added to the static ones, projected from the
+# projection's input u.
+function convolve!(history, static, projection, x, u, Dh)
+    K = size(static, 2)
+    dynamic = @rearrange(wide(linear(projection, u)), "(k h) t b -> 1 h k t b"; k = K)
+    taps = @rearrange(wide(static), "(d h) k -> d h k 1 1"; d = Dh) .+ dynamic
+    windows = @rearrange(wide(lagged!(history, x)), "(d h) k t b -> d h k t b"; d = Dh)
+    y = @rearrange(@reduce(sum, taps .* windows, "d h k t b -> d h 1 t b"), "d h 1 t b -> (d h) t b")
+    eltype(x).((y .+ wide(x)) ./ sqrt(eltype(y)(2K + 1)))
+end
+
+# ── attention ────────────────────────────────────────────────────────────────
+
+# 1 + α log(max(1, position / floor)): the full-attention layers' queries and
+# relative features grow with the position.
+logscale(positions, cfg, T) = 1 .+ cfg.log_alpha .* log.(max.(1, T.(positions) ./ cfg.log_floor))
+
+# Queries, the relative features and the sinks and output gate read the query
+# input; keys and values their own inputs. Keys and values are written into
+# the caches at the tokens' positions; a query reads its cache up to its own
+# position, the sliding-window layers no further back than the window. The
+# score of key c for a query at p carries the bias r · proj[p - c + 1, :] for
+# p - c below the bias's extent, and a sink per query and head takes a share
+# of the softmax's mass for no value.
+function attention!(state, w, cfg, xq, xk, xv, positions, sliding)
+    H, Hkv, Dh = sliding ? cfg.swa : cfg.full
+    T = eltype(xq)
+    q = @rearrange(linear(w.wq_du.weight, xq), "(d h) t b -> d h t b"; d = Dh)
+    q = T.(clip(q .* wide(w.q_l2_clip.scale), cfg.qk_clip))
+    r = @rearrange(linear(w.wr_du.weight, xq), "(e h) t b -> e h t b"; e = cfg.d_rel)
+    r = T.(clip(r .* wide(w.rel_l2_clip.scale), cfg.rel_clip))
+    if !sliding
+        τ = @rearrange(logscale(positions, cfg, eltype(wide(q))), "t b -> 1 1 t b")
+        q, r = T.(q .* τ), T.(r .* τ)
+    end
+    k = linear(w.wk_dv.weight, xk)
+    v = linear(w.wv_dv.weight, xv)
+    k = sliding ? convolve!(state.kconv, w.k_sconv.weight, k) :
+        convolve!(state.kconv, w.k_sconv.static_w, w.k_sconv.weight_proj, k, xk, Dh)
+    v = sliding ? convolve!(state.vconv, w.v_sconv.weight, v) :
+        convolve!(state.vconv, w.v_sconv.static_w, w.v_sconv.weight_proj, v, xv, Dh)
+    k = T.(clip(@rearrange(k, "(d h) t b -> d h t b"; d = Dh), cfg.qk_clip))
+    v = T.(rms(@rearrange(v, "(d h) t b -> d h t b"; d = Dh), cfg.eps))
+
+    (; K, V) = state
+    for b in axes(positions, 2)
+        K[:, :, positions[:, b], b:b] = k[:, :, :, b:b]
+        V[:, :, positions[:, b], b:b] = v[:, :, :, b:b]
+    end
+
+    extent = size(w.rel_logits_proj.proj, 1)
+    distance = @rearrange(positions, "t b -> 1 t b") .- axes(K, 3)
+    profiles = w.rel_logits_proj.proj[clamp.(distance, 0, extent - 1) .+ 1, :]
+    bias = @einsum(profiles, @rearrange(r, "e (g h) t b -> e g h t b"; h = Hkv), "c t b e, e g h t b -> c g h t b")
+    bias = ifelse.(@rearrange(distance .< extent, "c t b -> c 1 1 t b"), wide(bias), 0.0f0)
+
+    scores = @einsum(K, T.(q), "d h c b, d (g h) t b -> c g h t b") ./ sqrt(Float32(Dh)) .+ bias
+    seen = @rearrange(0 .<= distance .< (sliding ? cfg.window : typemax(Int)), "c t b -> c 1 1 t b")
+    scores = ifelse.(seen, scores, typemin(eltype(scores)))
+    sink = @rearrange(wide(linear(w.attn_sink_proj.weight, xq)), "(g h) t b -> 1 g h t b"; h = Hkv)
+    top = max.(@reduce(maximum, scores, "c g h t b -> 1 g h t b"), sink)
+    p = exp.(scores .- top)
+    p = p ./ (@reduce(sum, p, "c g h t b -> 1 g h t b") .+ exp.(sink .- top))
+    o = @einsum(V, p, "d h c b, c g h t b -> d (g h) t b")
+
+    gate = sigmoid.(linear(w.gate_attn.weight, xq))
+    linear(w.wo_ud.weight, T.(@rearrange(o, "d h t b -> (d h) t b") .* gate))
+end
+
+# ── mixture of experts ───────────────────────────────────────────────────────
+
+# The positions of the n largest along the first axis, (n, ...).
+function largest(x, n)
+    picked = map(1:n) do _
+        _, at = findmax(x; dims = 1)
+        i = getindex.(at, 1)
+        x = ifelse.(axes(x, 1) .== i, typemin(eltype(x)), x)
+        i
+    end
+    vcat(picked...)
+end
+
+# Each token goes to the experts whose sigmoid scores plus the router's bias
+# are largest, and returns their outputs weighed by the scores, normalized and
+# scaled. An expert's w13 interleaves its gate's and up projection's rows.
+function moe(w, cfg, x)
+    scores = sigmoid.(linear32(w.gate.weight, x))
+    chosen = largest(scores .+ wide(w.gate.bias), cfg.chosen)
+    weights = getindex.(Ref(scores), chosen, @rearrange(axes(x, 2), "t -> 1 t 1"), @rearrange(axes(x, 3), "b -> 1 1 b"))
+    weights = weights ./ (@reduce(sum, weights, "k t b -> 1 t b") .+ 1.0f-20) .* cfg.route_scale
+
+    w13 = w.experts.w13_weight[:, :, chosen]
+    gu = @rearrange(@einsum(w13, x, "i o k t b, i t b -> o k t b"), "(s o) k t b -> s o k t b"; s = 2)
+    gate, up = gu[1, :, :, :, :], gu[2, :, :, :, :]
+    a = eltype(x).(softcap.(gate, cfg.gate_cap) .* sigmoid.(gate) .* softcap.(up, cfg.up_cap))
+    y = @einsum(w.experts.w2_weight[:, :, chosen], a, "o i k t b, o k t b -> i k t b")
+    eltype(x).(@einsum(wide(y), weights, "i k t b, k t b -> i t b"))
+end
+
+# ── the layers ───────────────────────────────────────────────────────────────
+
+# One layer application: the attention over the stream x's depth mix (three
+# mixes, for queries, keys and values, in a full-attention layer), then the
+# MoE over the depth mix of what that leaves. The first layer of a block
+# archives x into the blocks and starts its stream from the attention's
+# output. In a pass after the first, `messages` (D, 4, T, B) holds the
+# previous pass's messages for the query, key, value and MoE inputs.
+function layer!(state, lw, queries, cfg, x, blocks, positions, boundary, sliding, messages)
+    (; eps) = cfg
+    mixed = queries.attn === nothing ? @rearrange(wide(x), "d t b -> d 1 t b") : depth(blocks, x, queries.attn, eps)
+    inputs = Tuple(mixed[:, min(j, size(mixed, 2)), :, :] for j in 1:3)
+    if messages !== nothing
+        controllers = (lw.controllers.attn, lw.controllers.k, lw.controllers.v)
+        inputs = Tuple(control(controllers[j], inputs[j], messages[:, j, :, :], eps) for j in 1:3)
+    end
+    norms = sliding ? (lw.attn_norm, lw.attn_norm, lw.attn_norm) : (lw.q_input_norm, lw.k_input_norm, lw.v_input_norm)
+    xq, xk, xv = (rmsnorm(inputs[j], norms[j].weight, eps) for j in 1:3)
+    h = attention!(state, lw.attn, cfg, xq, xk, xv, positions, sliding)
+    h = wide(convolve!(state.aconv, lw.attn_sconv.weight, h))
+
+    blocks = boundary ? (blocks..., x) : blocks
+    stream = boundary ? h : wide(x) .+ h
+    m = depth(blocks, stream, queries.mlp, eps)[:, 1, :, :]
+    m = messages === nothing ? m : control(lw.controllers.mlp, m, messages[:, 4, :, :], eps)
+    m = convolve!(state.mconv, lw.mlp_sconv.weight, moe(lw.mlp, cfg, rmsnorm(m, lw.mlp_norm.weight, eps)))
+    eltype(x).(stream .+ m), blocks
+end
+
+# Layer l's depth queries; the checkpoint's attention queries start at the
+# second layer, which the first layer has no blocks to mix for.
+depth_queries(w, l) = (attn = l == 1 ? nothing : w.attn_res.attn_queries[l-1], mlp = w.attn_res.mlp_queries[l])
+
+# The core's layer j reads four messages, queries (D, 4) for the query, key,
+# value and MoE inputs; the checkpoint holds them as [query, MoE] and [key,
+# value] of each layer in turn.
+function message_queries(w, j)
+    qm = @rearrange(w.middle_cycle_cross_pass_queries, "d (s l) -> d s l"; s = 2)
+    kv = @rearrange(w.middle_cycle_cross_pass_kv_queries, "d (s l) -> d s l"; s = 2)
+    hcat(qm[:, 1, j], kv[:, 1, j], kv[:, 2, j], qm[:, 2, j])
+end
+
+# The residual stream after every token, x (D, T, B) in the weights' type,
+# mixed over its depth and normed.
+function trunk!(w, cfg, states, tokens, positions)
+    (; eps, core, block) = cfg
+    x = rmsnorm(w.embed.weight[:, tokens], w.embed_norm.weight, eps)
+    blocks = ()
+    step = 0
+    function run!(l, x, blocks, messages = nothing)
+        step += 1
+        boundary = (l - 1) % block == 0
+        layer!(states[step], w.layers[l], depth_queries(w, l), cfg, x, blocks, positions, boundary, cfg.sliding[l], messages)
+    end
+    for l in 1:first(core)-1
+        x, blocks = run!(l, x, blocks)
+    end
+    prelude, prelude_blocks = x, blocks
+    # The bank a pass leaves the next: its blocks after the first, which
+    # every pass archives alike (the prelude's output), and its output.
+    for pass in 1:cfg.passes
+        bank = pass == 1 ? nothing : (blocks[length(prelude_blocks)+2:end], x)
+        x, blocks = prelude, prelude_blocks
+        for (j, l) in enumerate(core)
+            messages = bank === nothing ? nothing : depth(bank..., message_queries(w, j), eps)
+            x, blocks = run!(l, x, blocks, messages)
+        end
+    end
+    for l in last(core)+1:length(cfg.sliding)
+        x, blocks = run!(l, x, blocks)
+    end
+    rmsnorm(depth(blocks, x, w.attn_res.output_query, eps)[:, 1, :, :], w.norm.weight, eps)
+end
+
+# The logits of the token after each column of the stream, over the
+# vocabulary without the unembedding's padding, softcapped. The logits are
+# scored wide: in the stream's type, near ties would tie.
+function head(w, cfg, x)
+    logits = @einsum(w.unembed.weight, wide(x), "d v, d ... -> v ...")
+    softcap.(logits[1:cfg.vocab, ntuple(_ -> Colon(), ndims(x) - 1)...], cfg.logit_cap)
+end
+
+logits!(w, cfg, states, tokens, positions) = head(w, cfg, trunk!(w, cfg, states, tokens, positions))
+
+function forward!(w, cfg::Config, states, tokens, positions)
+    logits = head(w, cfg, trunk!(w, cfg, states, tokens, positions)[:, end, :])
+    Int32.(vec(mapslices(argmax, logits; dims = 1)))
+end
+
+# ── the checkpoint ───────────────────────────────────────────────────────────
+
+# The model's weights among a checkpoint's tensors: the language model's,
+# each layer's experts dequantized where the checkpoint quantizes them.
+function model_weights(tensors, cfg::Config)
+    llm = tree(tensors).model.llm
+    layers = [merge(l, (; mlp = merge(l.mlp, (; experts = dequantized(l.mlp.experts))))) for l in llm.layers]
+    merge(llm, (; layers))
+end
+
+# The experts as dense arrays. The real checkpoint's are NVFP4 and MXFP8 with
+# block scales beside them, which are not read yet.
+dequantized(experts) = :w13_weight_scale in propertynames(experts) ?
+    error("the experts are quantized, which the loader does not dequantize yet") : experts
+
+end

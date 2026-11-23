@@ -25,6 +25,8 @@ Base.getproperty(t::Tree, name::Symbol) = getfield(t, :fields)[name]
 Base.propertynames(t::Tree) = keys(getfield(t, :fields))
 Base.pairs(t::Tree) = pairs(getfield(t, :fields))
 Base.:(==)(a::Tree, b::Tree) = getfield(a, :fields) == getfield(b, :fields)
+# A tree with more set beside what it holds, or in place of it.
+Base.merge(t::Tree, more::NamedTuple) = Tree(merge(getfield(t, :fields), more))
 
 tree(d::AbstractDict{String}) = _tree([split(k, '.') => v for (k, v) in d])
 

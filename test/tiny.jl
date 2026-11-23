@@ -46,6 +46,7 @@ function tiny_qwen35_checkpoint(;
         end
     end
     cj = Dict{String,Any}(
+        "model_type" => "qwen3_5",
         "tie_word_embeddings" => true,
         "text_config" => Dict{String,Any}(
             "hidden_size" => D, "rms_norm_eps" => 1e-6, "head_dim" => Dh,

@@ -98,18 +98,16 @@ caches hold `Ctx` positions, its weights placed as `backend` takes them.
 function load(path; Ctx, backend = Eager())
     cj, tensors = open_checkpoint(path)
     cfg = config(cj; Ctx)
-    # model.jl scores with the embedding: a head of its own is not read.
-    cfg.tied || error("$path has a head apart from its embedding, which the model does not read yet")
-    weights = GC.@preserve tensors mapleaves(x -> place(backend, x), tree(tensors).model.language_model)
+    weights = GC.@preserve tensors mapleaves(x -> place(backend, x), model_weights(tensors, cfg))
     Model(weights, cfg; backend)
 end
 
 # An array of the host's where the weights are: tokens and positions.
-on_device(m::Model, x::AbstractArray) = copyto!(similar(m.weights.embed_tokens.weight, eltype(x), size(x)), x)
+on_device(m::Model, x::AbstractArray) = copyto!(similar(embedding(m.weights, m.config), eltype(x), size(x)), x)
 
 # Empty states for B sequences alike the weights: where they are, the caches
 # in their element type (`states` of model.jl).
-states(m::Model, B) = states(m.config, B, m.weights.embed_tokens.weight)
+states(m::Model, B) = states(m.config, B, embedding(m.weights, m.config))
 
 arrays(states) = Iterators.flatten(states)
 
