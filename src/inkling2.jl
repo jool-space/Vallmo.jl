@@ -343,8 +343,10 @@ end
 logits!(w, cfg, states, tokens, positions) = head(w, cfg, trunk!(w, cfg, states, tokens, positions))
 
 function forward!(w, cfg::Config, states, tokens, positions)
+    # The token is the largest logit's row as the MoE finds its experts:
+    # `mapslices(argmax, ...)` indexes scalars on a GPU array.
     logits = head(w, cfg, trunk!(w, cfg, states, tokens, positions)[:, end, :])
-    Int32.(vec(mapslices(argmax, logits; dims = 1)))
+    Int32.(vec(largest(logits, 1)))
 end
 
 # ── the checkpoint ───────────────────────────────────────────────────────────
