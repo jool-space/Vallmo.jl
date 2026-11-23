@@ -3,7 +3,8 @@
 
 The `vallmo` command — Julia app (1.12) tying the twins together:
 Poppy (the server-agnostic chat TUI) opened with the Vallmo persona,
-and Vallmo's server (Qwen3.5 compiled by a backend: Tempest by default).
+and Vallmo's server (a model of a family Vallmo knows, Qwen3.5 or Inkling 2,
+run by a backend: Tempest by default).
 
     vallmo chat  [--url …]
     vallmo serve [--model …] [--backend …] [--tokenizer …] [--host …] [--port …] [--ctx …] [--max-new …]
@@ -18,7 +19,7 @@ import Poppy
 using PrecompileTools
 
 const USAGE = """
-vallmo — Qwen3.5 on the jool stack: server and chat client
+vallmo — Qwen3.5 and Inkling 2 on the jool stack: server and chat client
 
   vallmo [chat] [--url http://127.0.0.1:8080]
       The poppy chat client. The flower blooms while the model streams.

@@ -15,6 +15,7 @@ include("../src/safetensors/tree.jl")
 include("../src/microscaling.jl")
 include("../src/checkpoint.jl")
 include("../src/model.jl")
+include("../src/chat.jl")
 include("tiny_inkling.jl")
 
 weights(st, cfg, T) = model_weights(Dict(name => T.(x) for (name, x) in st), cfg)
@@ -69,6 +70,19 @@ positions = repeat(Int32.(1:T), 1, B)
         logits32 = Inkling2.logits!(weights(st, cfg, Float32), cfg, empty_states(cfg, Float32, B), tokens, positions)
         @test maximum(abs.(logits32 .- logits)) <= 1e-4 * maximum(abs.(logits))
     end
+end
+
+# As transformers renders the checkpoint's chat_template.jinja (lane A's
+# reference prompts): the effort a system line before the user's message.
+@testset "the chat as Inkling's template renders it" begin
+    ask = [Dict("role" => "user", "content" => "What is the capital of France? Answer in one sentence.")]
+    @test chat_prompt(cfg, ask) == "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|>" *
+        "<|message_user|><|content_text|>What is the capital of France? Answer in one sentence.<|end_message|>"
+    @test startswith(chat_prompt(cfg, ask; reasoning_effort = "none", stream = true),
+                     "<|message_system|><|content_text|>Thinking effort level: 0<|end_message|><|message_user|>")
+    turn = [ask; Dict("role" => "assistant", "content" => "Paris.", "reasoning_content" => "Easy.")]
+    @test endswith(chat_prompt(cfg, turn), "<|message_model|><|content_thinking|>Easy.<|end_message|>" *
+        "<|message_model|><|content_text|>Paris.<|end_message|><|content_model_end_sampling|>")
 end
 
 # The formats read an element at a time, apart from `dense`'s broadcasts.

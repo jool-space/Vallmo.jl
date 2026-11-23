@@ -14,31 +14,6 @@ import HTTP
 import JSON
 import Bop
 
-# ── chat template (Qwen3.5) ──────────────────────────────────────────────────
-
-content_text(c::AbstractString) = String(c)
-content_text(parts::AbstractVector) =
-    join(p["text"] for p in parts if get(p, "type", "text") == "text")
-
-# History never carries thought: the template strips assistant think blocks.
-strip_think(s) = replace(s, r"<think>.*?</think>\s*"s => "")
-
-# enable_think=false prefills an empty think block after the assistant
-# header — the model sees thinking as already over and answers directly
-# (the same trick the official template's enable_thinking=false uses).
-function render_chat(messages; enable_think::Bool = true)
-    io = IOBuffer()
-    for m in messages
-        role = m["role"]
-        text = content_text(m["content"])
-        role == "assistant" && (text = strip_think(text))
-        print(io, "<|im_start|>", role, "\n", text, "<|im_end|>\n")
-    end
-    print(io, "<|im_start|>assistant\n")
-    enable_think || print(io, "<think>\n\n</think>\n\n")
-    return String(take!(io))
-end
-
 # ── the worker ───────────────────────────────────────────────────────────────
 
 struct Job
@@ -142,8 +117,11 @@ end
 
 function handle_chat(http, st)
     body = JSON.parse(String(read(http)))
-    prompt = render_chat(body["messages"];
-                         enable_think = get(body, "enable_thinking", true) === true)
+    # The model's family renders the chat as its template does; the request's
+    # other fields are the template's variables (`enable_thinking` for
+    # Qwen3.5, `reasoning_effort` for Inkling 2), each family reading its own.
+    prompt = Vallmo.chat_prompt(st.config, body["messages"];
+                                (Symbol(k) => v for (k, v) in body if k != "messages")...)
     ids = Int32.(Bop.encode(st.tok, prompt).ids .+ 1)     # 0-based → 1-based
     T = length(ids)
     room = st.ctx - T - 1
@@ -310,7 +288,7 @@ function serve(args::AbstractVector{<:AbstractString})
     @info "programs ready" seconds = round(t; digits = 1)
 
     jobs = Channel{Job}(16)
-    st = (; tok, jobs, cfg.ctx, cfg.max_new, counter = Ref(0),
+    st = (; tok, jobs, model.config, cfg.ctx, cfg.max_new, counter = Ref(0),
         model_id = replace(basename(cfg.model_path), r"\.gguf$" => ""),
         created = round(Int, time()))
     errormonitor(@async Base.invokelatest(serve_worker, model, tok, jobs))
