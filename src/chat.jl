@@ -6,6 +6,9 @@
 # has and ignores the rest.
 #
 #     chat_prompt(config, messages; options...) -> String
+#
+# And a reply read back: which of its tokens are reasoning and which the
+# answer (`reply_channels`), as an OpenAI-style reply has them apart.
 
 content_text(c::AbstractString) = String(c)
 content_text(parts::AbstractVector) = join(p["text"] for p in parts if get(p, "type", "text") == "text")
@@ -26,6 +29,14 @@ function chat_prompt(::Qwen35.Config, messages; enable_thinking = true, _...)
     String(take!(io))
 end
 
+# What a family's reply says where: the markers of its output, as text, that
+# open its reasoning or its answer or close either (`:none`, whose tokens
+# say nothing), and the channel a reply starts in.
+#
+#     reply_channels(config) -> (; start, markers = (text => channel, ...))
+
+reply_channels(::Qwen35.Config) = (start = :content, markers = ("<think>" => :reasoning, "</think>" => :content))
+
 # Inkling 2 (the checkpoint's chat_template.jinja, its text messages): each
 # message a role token then a content block per text, `<|end_message|>`
 # closing each, an assistant's turn ended by `<|content_model_end_sampling|>`;
@@ -35,6 +46,12 @@ const INKLING_ROLES = Dict("user" => "<|message_user|>", "assistant" => "<|messa
                            "system" => "<|message_system|>", "tool" => "<|message_tool|>")
 const INKLING_EFFORTS = Dict("none" => 0.0, "minimal" => 0.1, "low" => 0.2, "medium" => 0.7,
                              "high" => 0.9, "xhigh" => 0.99, "max" => 0.99)
+
+# A reply is messages of the model's: `<|message_model|>`, then
+# `<|content_thinking|>` or `<|content_text|>` and the message's text, closed
+# by `<|end_message|>`.
+reply_channels(::Inkling2.Config) = (start = :none,
+    markers = ("<|content_thinking|>" => :reasoning, "<|content_text|>" => :content, "<|end_message|>" => :none))
 
 function chat_prompt(::Inkling2.Config, messages; reasoning_effort = nothing, _...)
     effort = reasoning_effort === nothing ? 0.9 :

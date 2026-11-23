@@ -29,6 +29,8 @@ empty_states!(s) = foreach(x -> fill!(x, zero(eltype(x))), Vallmo.arrays(s))
 # byte-suffix beyond what was already sent — append-only for byte-level BPE,
 # except a trailing incomplete codepoint (a token split mid-UTF-8), which is
 # withheld until its partner token lands.
+# The reply is read into its family's channels (`Vallmo.reply_channels`):
+# a marker token switches the channel, and each channel streams its own text.
 function serve_worker(model, tok, jobs)
     # Prefix cache, one conversation slot: `snap` holds the states right after
     # prefilling `cached` (think blocks are stripped from history by the
@@ -38,6 +40,8 @@ function serve_worker(model, tok, jobs)
     states, snap = Vallmo.states(model, 1), Vallmo.states(model, 1)
     cached = Int32[]
     eos = model.config.eos
+    channels = Vallmo.reply_channels(model.config)
+    marker = Dict(Int32(only(Bop.encode(tok, text).ids) + 1) => channel for (text, channel) in channels.markers)
     for job in jobs
         try
             ids = job.ids
@@ -56,11 +60,11 @@ function serve_worker(model, tok, jobs)
             cached = ids
             Tc > 0 && @info "prefix cache: reused $Tc tokens, prefilled $(length(ids) - Tc)"
 
-            acc = Int32[]
-            hit_eos = false
-            sent = ""
-            emit! = function ()
-                full = Bop.decode(tok, acc .- 1)
+            said = Dict(:reasoning => Int32[], :content => Int32[])
+            sent = Dict(:reasoning => "", :content => "")
+            channel, made, hit_eos = channels.start, 0, false
+            emit! = function (channel)
+                full = Bop.decode(tok, said[channel] .- 1)
                 # Byte-level BPE token boundaries can split a codepoint:
                 # Bop.decode then passes the raw incomplete bytes through,
                 # so trim by validity, not by char.
@@ -70,24 +74,29 @@ function serve_worker(model, tok, jobs)
                     (c == '�' || !isvalid(c)) || break
                     safe = safe[1:prevind(safe, lastindex(safe))]
                 end
-                if startswith(safe, sent) && ncodeunits(safe) > ncodeunits(sent)
-                    put!(job.out, (:delta, safe[ncodeunits(sent)+1:end]))
-                    sent = safe
+                if startswith(safe, sent[channel]) && ncodeunits(safe) > ncodeunits(sent[channel])
+                    put!(job.out, (:delta, channel => safe[ncodeunits(sent[channel])+1:end]))
+                    sent[channel] = safe
                 end
             end
             t1 = time()
             Vallmo.decode!(model, states, [next], [length(ids)]; max_new = job.max_new, eos) do _, t
                 t == eos && (hit_eos = true; return)
-                push!(acc, t)
-                emit!()
+                made += 1
+                if haskey(marker, t)
+                    channel = marker[t]
+                elseif channel !== :none
+                    push!(said[channel], t)
+                    emit!(channel)
+                end
             end
             decode_s = time() - t1
-            emit!()                                    # flush a withheld tail
+            foreach(emit!, keys(said))                # flush a withheld tail
             put!(job.out, (:done, (;
                 finish = hit_eos ? "stop" : "length",
-                completion_tokens = length(acc),
+                completion_tokens = made,
                 reused = Tc,
-                timing = (; prefill_s, tok_s = length(acc) / decode_s))))
+                timing = (; prefill_s, tok_s = made / decode_s))))
         catch err
             if err isa InvalidStateException      # handler closed `out`: client gone
                 @info "generation aborted (client disconnected)"
@@ -114,6 +123,10 @@ function respond_json(http, status, obj)
     write(http, JSON.json(obj))
     return
 end
+
+# A piece of a reply as a streamed delta: the answer's `content` or the
+# reasoning's `reasoning_content`.
+delta((channel, text)) = channel === :reasoning ? (; reasoning_content = text) : (; content = text)
 
 # The worker's account of a request, which both responses carry as `vallmo`:
 # the prompt's tokens, how many the prefix cache held, and the timings.
@@ -157,18 +170,18 @@ function handle_chat(http, st)
         sse(chunk((; role = "assistant", content = ""), nothing))
         finish, vallmo = "stop", (;)
         for (kind, payload) in out
-            kind === :delta && sse(chunk((; content = payload), nothing))
+            kind === :delta && sse(chunk(delta(payload), nothing))
             kind === :done && ((finish, vallmo) = (payload.finish, account(T, payload)))
             kind === :error && sse((; error = (; message = payload)))
         end
         sse(merge(chunk((;), finish), (; vallmo)))
         write(http, "data: [DONE]\n\n")
     else
-        parts = String[]
+        parts = Dict(:reasoning => String[], :content => String[])
         finish, completion_tokens = "stop", 0
         vallmo = (;)
         for (kind, payload) in out
-            kind === :delta && push!(parts, payload)
+            kind === :delta && push!(parts[first(payload)], last(payload))
             kind === :done && begin
                 finish, completion_tokens = payload.finish, payload.completion_tokens
                 vallmo = account(T, payload)
@@ -179,7 +192,8 @@ function handle_chat(http, st)
         respond_json(http, 200, (;
             id, object = "chat.completion", created, model = st.model_id,
             choices = [(; index = 0, finish_reason = finish,
-                message = (; role = "assistant", content = join(parts)))],
+                message = (; role = "assistant", content = join(parts[:content]),
+                    (isempty(parts[:reasoning]) ? (;) : (; reasoning_content = join(parts[:reasoning])))...))],
             usage = (; prompt_tokens = T, completion_tokens,
                 total_tokens = T + completion_tokens),
             vallmo))
