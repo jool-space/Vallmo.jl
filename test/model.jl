@@ -97,5 +97,28 @@ positions = repeat(Int32.(1:T), 1, B)
         next32, states32 = run!(w32, cfg, empty_states(cfg, Float32, B), tokens, positions)
         @test next32 == next
         @test agree(states32, states; rtol = 1e-4)
+        @test loss(w32, cfg, tokens) ≈ loss(w, cfg, tokens) rtol = 1e-5
+    end
+
+    @testset "the loss scores each token's logits against the token that follows" begin
+        logits = head(w, cfg, trunk!(w, cfg, empty_states(cfg, Float64, B), tokens, positions))
+        for t in 1:T
+            upto, _ = run!(w, cfg, empty_states(cfg, Float64, B), tokens[1:t, :], positions[1:t, :])
+            @test upto == [argmax(logits[:, t, b]) for b in 1:B]
+        end
+        entropy(t, b) = log(sum(exp, logits[:, t, b])) - logits[tokens[t+1, b], t, b]
+        @test loss(w, cfg, tokens) ≈ sum(entropy(t, b) for t in 1:T-1, b in 1:B) / ((T - 1) * B) rtol = 1e-12
+        @test loss(w, cfg, tokens) ≈ sum(loss(w, cfg, tokens[:, b:b]) for b in 1:B) / B rtol = 1e-12
+    end
+
+    @testset "a head apart from the embedding" begin
+        untied = merge(cj, Dict("tie_word_embeddings" => false))
+        emb = st["model.language_model.embed_tokens.weight"]
+        tensors = merge(st, Dict("lm_head.weight" => emb[:, end:-1:1]))
+        cfgu = config(untied; Ctx = 16)
+        wu = model_weights(Dict(name => Float64.(x) for (name, x) in tensors), cfgu)
+        tied = forward!(w, cfg, empty_states(cfg, Float64, B), tokens, positions)
+        @test forward!(wu, cfgu, empty_states(cfgu, Float64, B), tokens, positions) == Int32(vocab + 1) .- tied
+        @test model_weights(Dict(name => Float64.(x) for (name, x) in st), cfg) == w
     end
 end

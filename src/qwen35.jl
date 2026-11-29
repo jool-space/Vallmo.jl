@@ -36,7 +36,7 @@ module Qwen35
 using Einops
 using Statistics: mean
 import ..wide, ..residual, ..silu, ..sigmoid, ..softplus, ..linear, ..rms, ..unit, ..tree
-import ..forward!, ..states, ..model_weights, ..embedding
+import ..forward!, ..trunk!, ..head, ..with_ctx, ..states, ..model_weights, ..embedding
 
 # What the model reads of a checkpoint's config, under the names its code
 # uses. `Ctx` is not the checkpoint's: it is how many positions the caches
@@ -88,11 +88,15 @@ function config(cj; Ctx)
     )
 end
 
-# The model's weights among a checkpoint's tensors: the language model's.
+with_ctx(cfg::Config, Ctx) = Config(; (k => k === :Ctx ? Ctx : getfield(cfg, k) for k in fieldnames(Config))...)
+
+# The model's weights among a checkpoint's tensors: the language model's, and
+# beside it the head where the checkpoint has one apart from its embedding
+# (the 27B; the 4B ties them), under the checkpoint's own name for it, `lm_head`.
 function model_weights(tensors, cfg::Config)
-    # The model scores with the embedding: a head of its own is not read.
-    cfg.tied || error("the checkpoint has a head apart from its embedding, which the model does not read yet")
-    tree(tensors).model.language_model
+    whole = tree(tensors)
+    lm = whole.model.language_model
+    cfg.tied ? lm : merge(lm, (; lm_head = whole.lm_head))
 end
 
 # The array the states and the inputs are made like: where the weights are,
@@ -232,8 +236,9 @@ end
 
 # ── the model ────────────────────────────────────────────────────────────────
 
-# The head is the embedding (the 4B ties them).
-function forward!(w, cfg::Config, states, tokens, positions)
+# The layers: the residual stream after the last of them, (D, T, B), each
+# column what the model holds of its sequence after that token.
+function trunk!(w, cfg::Config, states, tokens, positions)
     x = w.embed_tokens.weight[:, tokens]
     for (i, layer) in enumerate(w.layers)
         xn = rmsnorm(x, layer.input_layernorm.weight, cfg.eps)
@@ -245,9 +250,18 @@ function forward!(w, cfg::Config, states, tokens, positions)
         x = residual(x, h)
         x = residual(x, mlp(layer.mlp, rmsnorm(x, layer.post_attention_layernorm.weight, cfg.eps)))
     end
-    # The logits are scored wide: in the stream's type, near ties would tie.
-    last = rmsnorm(x[:, end, :], w.norm.weight, cfg.eps)
-    logits = @einsum(w.embed_tokens.weight, wide(last), "d v, d b -> v b")
+    x
+end
+
+# The head: each column of the stream scored against every token, the logits
+# of the token that follows it. Its weight is the embedding where the
+# checkpoint ties the two (the 4B) and the checkpoint's own where it does not
+# (the 27B). The logits are scored wide: in the stream's type, near ties would tie.
+unembedding(w, cfg::Config) = cfg.tied ? w.embed_tokens.weight : w.lm_head.weight
+head(w, cfg::Config, x) = @einsum(unembedding(w, cfg), wide(rmsnorm(x, w.norm.weight, cfg.eps)), "d v, d ... -> v ...")
+
+function forward!(w, cfg::Config, states, tokens, positions)
+    logits = head(w, cfg, trunk!(w, cfg, states, tokens, positions)[:, end, :])
     # Each sequence's token is the row of its column's largest logit.
     Int32.(vec(mapslices(argmax, logits; dims = 1)))
 end

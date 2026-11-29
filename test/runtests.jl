@@ -70,6 +70,7 @@ end
         W = rt["float32_35"]
         @test W isa Matrix{Float32}
         @test size(W) == (5, 3)                          # header's [3, 5], reversed
+        @test Vallmo.prefetch(W) === W
         @test W == reshape(Float32.(0:14), 5, 3)
         @test strides(W) == (1, 5)                       # honest contiguous Array
 

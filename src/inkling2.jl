@@ -28,7 +28,7 @@ module Inkling2
 
 using Einops
 import ..wide, ..sigmoid, ..linear, ..rms, ..tree, ..Tree, ..stored
-import ..forward!, ..states, ..model_weights, ..embedding, ..prefill_chunks
+import ..forward!, ..trunk!, ..head, ..with_ctx, ..states, ..model_weights, ..embedding, ..prefill_chunks
 
 # A config is constants, every field a number or a tuple of them: a compiler
 # takes an array among a call's arguments, a config's fields too, for an
@@ -98,6 +98,7 @@ function config(cj; Ctx)
     )
 end
 
+with_ctx(cfg::Config, Ctx) = Config(; (k => k === :Ctx ? Ctx : getfield(cfg, k) for k in fieldnames(Config))...)
 embedding(w, ::Config) = w.embed.weight
 
 # Each token of a call gathers its own experts' weights (`moe`), so a chunk
@@ -341,7 +342,7 @@ end
 
 # The residual stream after every token, x (D, T, B) in the weights' type,
 # mixed over its depth and normed.
-function trunk!(w, cfg, states, tokens, positions)
+function trunk!(w, cfg::Config, states, tokens, positions)
     (; eps, block) = cfg
     core = core_layers(cfg)
     x = rmsnorm(w.embed.weight[:, tokens], w.embed_norm.weight, eps)
@@ -375,7 +376,7 @@ end
 # The logits of the token after each column of the stream, over the
 # vocabulary without the unembedding's padding, softcapped. The logits are
 # scored wide: in the stream's type, near ties would tie.
-function head(w, cfg, x)
+function head(w, cfg::Config, x)
     logits = @einsum(w.unembed.weight, wide(x), "d v, d ... -> v ...")
     softcap.(logits[1:cfg.vocab, ntuple(_ -> Colon(), ndims(x) - 1)...], cfg.logit_cap)
 end

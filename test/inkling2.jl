@@ -69,6 +69,13 @@ positions = repeat(Int32.(1:T), 1, B)
         logits = Inkling2.logits!(w, cfg, empty_states(cfg, Float64, B), tokens, positions)
         logits32 = Inkling2.logits!(weights(st, cfg, Float32), cfg, empty_states(cfg, Float32, B), tokens, positions)
         @test maximum(abs.(logits32 .- logits)) <= 1e-4 * maximum(abs.(logits))
+        @test loss(weights(st, cfg, Float32), cfg, tokens) ≈ loss(w, cfg, tokens) rtol = 1e-4
+    end
+
+    @testset "the loss scores each token's logits against the token that follows" begin
+        logits = Inkling2.logits!(w, cfg, empty_states(cfg, Float64, B), tokens, positions)
+        entropy(t, b) = log(sum(exp, logits[:, t, b])) - logits[tokens[t+1, b], t, b]
+        @test loss(w, cfg, tokens) ≈ sum(entropy(t, b) for t in 1:T-1, b in 1:B) / ((T - 1) * B) rtol = 1e-12
     end
 end
 

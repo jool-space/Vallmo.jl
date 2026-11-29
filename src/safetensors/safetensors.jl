@@ -78,6 +78,32 @@ function SafeTensors(paths::AbstractVector{<:AbstractString})
     return SafeTensors(roots, tensors, metadata)
 end
 
+# madvise's MADV_POPULATE_READ (Linux 5.14): bring a range's pages into the
+# process now, in one call.
+const POPULATE_READ = Cint(22)
+
+"""
+    prefetch(x) -> x
+
+Say that all of `x` is about to be read. A tensor aliases its file's mapped
+pages, and opening a checkpoint touches none of them; they come into the
+process one fault at a time as they are first read. A copy to a device reads
+them from inside the driver, where each fault is slow: the 4B's weights went
+up at 0.25 GiB/s that way, and at 5 GiB/s with their pages asked for first, as
+this does, a tensor at a time. Where the system has no such call it does
+nothing.
+"""
+function prefetch(x::Array)
+    Sys.islinux() || return x
+    page = UInt(ccall(:getpagesize, Cint, ()))
+    from = UInt(pointer(x)) & ~(page - 1)
+    to = UInt(pointer(x)) + sizeof(x)
+    # A refusal (an older kernel) leaves the pages to their faults.
+    ccall(:madvise, Cint, (Ptr{Cvoid}, Csize_t, Cint), Ptr{Cvoid}(from), to - from, POPULATE_READ)
+    return x
+end
+prefetch(x) = x
+
 # Resolve a checkpoint: a .safetensors file, or a directory holding either
 # model.safetensors or an HF index (whose weight_map names the shard list —
 # possibly "00001-of-00001"; small models ship indexes too).

@@ -105,11 +105,12 @@ function load(path; Ctx, backend = Eager(), chunks = nothing)
     Model(weights, cfg; backend, chunks = something(chunks, prefill_chunks(cfg)))
 end
 
-# A leaf of the weights as the backend holds it; a block-scaled one is placed
-# as stored and made dense there (microscaling.jl), so its dense values are
-# the only copy held.
-placed(b::Backend, x) = place(b, x)
-placed(b::Backend, q::BlockScaled) = dense(mapstored(x -> place(b, x), q))
+# A leaf of the weights as the backend holds it; each weight's pages are asked
+# for whole before it is placed (`prefetch`, safetensors.jl), and a block-scaled
+# weight is placed as stored and made dense there (microscaling.jl), so its
+# dense values are the only copy held.
+placed(b::Backend, x) = place(b, prefetch(x))
+placed(b::Backend, q::BlockScaled) = dense(mapstored(x -> place(b, prefetch(x)), q))
 
 # An array of the host's where the weights are: tokens and positions.
 on_device(m::Model, x::AbstractArray) = copyto!(similar(embedding(m.weights, m.config), eltype(x), size(x)), x)

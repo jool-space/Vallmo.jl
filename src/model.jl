@@ -36,9 +36,30 @@ using Einops
 using Statistics: mean
 
 function forward! end
+function trunk! end
+function head end
+function with_ctx end
 function states end
 function model_weights end
 function embedding end
+
+# A training pass is a prefill of every sequence from its first position, so
+# its caches hold the T positions it writes and then reads, and its positions
+# are the tokens' rows, a broadcast that runs where the tokens are.
+function loss(w, cfg, tokens)
+    T, B = size(tokens)
+    positions = Int32.(axes(tokens, 1) .+ zero.(tokens))
+    empty = states(with_ctx(cfg, T), B, embedding(w, cfg))
+    x = trunk!(w, cfg, empty, tokens, positions)
+    # The last token has none after it to be scored against.
+    logits = head(w, cfg, x[:, 1:end-1, :])
+    # The log of the softmax, its largest logit taken out first as the
+    # attention's is, read at the row of the token that follows.
+    z = logits .- @reduce(maximum, logits, "v t b -> 1 t b")
+    logp = z .- log.(@reduce(sum, exp.(z), "v t b -> 1 t b"))
+    follows = axes(logits, 1) .== @rearrange(tokens[2:end, :], "t b -> 1 t b")
+    -sum(ifelse.(follows, logp, zero(eltype(logp)))) / ((T - 1) * B)
+end
 
 # The prompt lengths the engine prefills a sequence in, a call each, longest
 # first and ending in 1; a family whose cost a token does not fall with a
