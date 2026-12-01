@@ -6,6 +6,11 @@ using Vallmo: Vallmo, ReactantBackend
 using Reactant: Reactant, @compile
 
 Vallmo.place(::ReactantBackend, x) = Reactant.to_rarray(x)
+# Reactant lacks bitwise `>>` on UInt8 and `Microfloats.Float8_E4M3FN`, so
+# block-scaled weights are dequantized one tensor at a time on the host before
+# placement.
+Vallmo.placed(b::ReactantBackend, q::Vallmo.BlockScaled) =
+    Vallmo.place(b, Vallmo.dense(Vallmo.mapstored(Vallmo.prefetch, q)))
 Vallmo.program(::ReactantBackend, f, args...) = @compile f(args...)
 # A result read back waits for its own buffer only: the states are waited on apart.
 Vallmo.synchronize(::ReactantBackend, x) = foreach(Reactant.synchronize, Vallmo.arrays(x))
