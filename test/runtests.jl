@@ -209,13 +209,10 @@ end
 
 end
 
-# The model is held to itself with nothing of Vallmo loaded, and the engine
-# to the model: each in a module of its own.
-module ModelTests include("model.jl") end
-module InklingTests include("inkling2.jl") end
-module EngineTests
-include("engine.jl")
-include("tempest.jl")
-# Reactant only where the environment has it: it is no dependency of these tests.
+# Parameterized corpus conformance across every registered model family and
+# available backend (Eager, Tempest, and Reactant when present).
+module CorpusTests
+include("corpus.jl")
+Base.find_package("Tempest") === nothing ? @info("Tempest not found: its backend's test skipped") : include("tempest.jl")
 Base.find_package("Reactant") === nothing ? @info("Reactant not found: its backend's test skipped") : include("reactant.jl")
 end

@@ -1,30 +1,14 @@
-# qwen35.jl — Qwen3.5 as array code, under the contract of model.jl.
-#
-#     forward!(weights, config, states, tokens, positions) -> tokens
+# models/qwen35.jl — Qwen3.5 as array code, under the contract of model.jl.
 #
 #   weights    the checkpoint's own tree, `tree(st).model.language_model`
+#              (or `tree(st).model` for text-only checkpoints), plus `lm_head`
+#              where untied (e.g. 27B)
 #   config     a `Qwen35.Config`, `config(cj; Ctx)` (checkpoint.jl)
-#   states     one per layer, in the layers' order, each of B sequences
-#              (`states(config, B, like)` makes them empty):
+#   states     one per layer, in the layers' order, each of B sequences:
 #                attention  (K, V)     each (Dh, Hkv, Ctx, B)
 #                DeltaNet   (S, conv)  S (DkL, DvL, HvL, B); conv (n, convK, B),
 #                                      the conv's last convK inputs,
 #                                      n = 2·DkL·HkL + DvL·HvL
-#   tokens     (T, B) Int32, 1-based: T tokens of each of B sequences
-#   positions  (T, B) Int32, 1-based: where in its sequence's context each
-#              token sits
-#
-# It returns the greedy next token of each sequence, (B,) Int32, after the
-# last of its tokens, and leaves in `states` the states after them: the states
-# are the one thing it writes, each where it is, a cache at its sequence's
-# positions. One token is a decode step; T tokens into empty states are a
-# prefill; T tokens at later positions into kept states are a prefill resumed.
-#
-# The sequences of a batch share nothing but the weights. Each has its own
-# states and its own positions, and reads its cache up to its own position,
-# so sequences of different lengths step together. Every (t, b) is a token of
-# its sequence: a batch steps T tokens of each. test/model.jl holds each
-# sequence of a batch to itself alone, and the three uses to each other.
 #
 # Axes, by the letters the patterns use: `t` tokens, `b` the batch's
 # sequences, `c` the cache's positions, `d` a head's features, `h` heads, `g`
@@ -35,13 +19,13 @@ module Qwen35
 
 using Einops
 using Statistics: mean
-import ..wide, ..residual, ..silu, ..sigmoid, ..softplus, ..linear, ..rms, ..unit, ..tree
-import ..forward!, ..trunk!, ..head, ..with_ctx, ..states, ..model_weights, ..embedding
+import ..wide, ..residual, ..silu, ..sigmoid, ..softplus, ..linear, ..rms, ..unit, ..tree, ..content_text
+import ..trunk!, ..head, ..with_ctx, ..states, ..model_weights, ..embedding, ..chat_prompt, ..reply_channels, ..register_family!
 
 # What the model reads of a checkpoint's config, under the names its code
 # uses. `Ctx` is not the checkpoint's: it is how many positions the caches
 # hold, chosen where the model is loaded.
-Base.@kwdef struct Config
+Base.@kwdef struct Config{L}
     D::Int
     eps::Float32
     Dh::Int
@@ -55,19 +39,20 @@ Base.@kwdef struct Config
     HvL::Int
     convK::Int
     inter::Int
-    # A config is constants: a compiler takes an array among a call's
-    # arguments for an input it traces.
-    layer_types::Tuple{Vararg{String}}
+    # A config is constants with concrete field types (Tempest traces Vector
+    # fields; Reactant's type tracer rejects unbound Tuple{Vararg{T}}).
+    layer_types::NTuple{L, String}
     tied::Bool
     eos::Int32
     Ctx::Int
 end
 
 function config(cj; Ctx)
-    tc = cj["text_config"]
+    tc = get(cj, "text_config", cj)
     rope = tc["rope_parameters"]
     tied = something(get(cj, "tie_word_embeddings", nothing), get(tc, "tie_word_embeddings", nothing), false)
-    Config(;
+    layer_types = Tuple(String.(tc["layer_types"]))
+    Config{length(layer_types)}(;
         D = Int(tc["hidden_size"]),
         eps = Float32(tc["rms_norm_eps"]),
         Dh = Int(tc["head_dim"]),
@@ -81,21 +66,21 @@ function config(cj; Ctx)
         HvL = Int(tc["linear_num_value_heads"]),
         convK = Int(tc["linear_conv_kernel_dim"]),
         inter = Int(tc["intermediate_size"]),
-        layer_types = Tuple(String.(tc["layer_types"])),
+        layer_types,
         tied,
         eos = Int32(tc["eos_token_id"] + 1),
         Ctx,
     )
 end
 
-with_ctx(cfg::Config, Ctx) = Config(; (k => k === :Ctx ? Ctx : getfield(cfg, k) for k in fieldnames(Config))...)
+with_ctx(cfg::Config{L}, Ctx) where {L} = Config{L}(; (k => k === :Ctx ? Ctx : getfield(cfg, k) for k in fieldnames(Config))...)
 
 # The model's weights among a checkpoint's tensors: the language model's, and
 # beside it the head where the checkpoint has one apart from its embedding
 # (the 27B; the 4B ties them), under the checkpoint's own name for it, `lm_head`.
 function model_weights(tensors, cfg::Config)
     whole = tree(tensors)
-    lm = whole.model.language_model
+    lm = hasproperty(whole.model, :language_model) ? whole.model.language_model : whole.model
     cfg.tied ? lm : merge(lm, (; lm_head = whole.lm_head))
 end
 
@@ -103,10 +88,9 @@ end
 # in the stream's element type.
 embedding(w, ::Config) = w.embed_tokens.weight
 
-# The states of B sequences, empty, as the header lays them out: arrays of
-# the kind of `like` (an `Array`, a `CuArray`), the caches and the conv's
-# inputs in its element type, the delta rule's S at least in Float32, as the
-# rule below computes it.
+# The states of B sequences, empty: arrays of the kind of `like` (an `Array`,
+# a `CuArray`), the caches and the conv's inputs in its element type, the delta
+# rule's S at least in Float32, as the rule below computes it.
 function states(cfg::Config, B, like::AbstractArray)
     (; Dh, Hkv, Ctx, DkL, HkL, DvL, HvL, convK, layer_types) = cfg
     zeroed(T, dims...) = fill!(similar(like, T, dims), zero(T))
@@ -158,11 +142,6 @@ function attention!(state, w, cfg, x, positions)
     k = rope(rmsnorm(k, w.k_norm.weight, eps), positions, cfg)
     v = @rearrange(linear(w.v_proj.weight, x), "(d h) t b -> d h t b"; d = Dh)
 
-    # Each sequence writes its tokens at its own positions. Were an array of
-    # Cartesian indices built from traced positions taken by every compiler,
-    # this would be one statement, each token's place its (position,
-    # sequence): `at = CartesianIndex.(positions, @rearrange(axes(positions,
-    # 2), "b -> 1 b")); K[:, :, at] .= k`.
     (; K, V) = state
     for b in axes(positions, 2)
         K[:, :, positions[:, b], b:b] = k[:, :, :, b:b]
@@ -260,10 +239,27 @@ end
 unembedding(w, cfg::Config) = cfg.tied ? w.embed_tokens.weight : w.lm_head.weight
 head(w, cfg::Config, x) = @einsum(unembedding(w, cfg), wide(rmsnorm(x, w.norm.weight, cfg.eps)), "d v, d ... -> v ...")
 
-function forward!(w, cfg::Config, states, tokens, positions)
-    logits = head(w, cfg, trunk!(w, cfg, states, tokens, positions)[:, end, :])
-    # Each sequence's token is the row of its column's largest logit.
-    Int32.(vec(mapslices(argmax, logits; dims = 1)))
+# ── chat ─────────────────────────────────────────────────────────────────────
+
+# Qwen3.5: `<|im_start|>role\n…<|im_end|>\n` and the assistant's header to
+# go on from. History never carries thought: the template strips assistant
+# think blocks. `enable_thinking = false` prefills an empty think block, so
+# the model sees thinking as over and answers directly.
+function chat_prompt(::Config, messages; enable_thinking = true, _...)
+    io = IOBuffer()
+    for m in messages
+        text = content_text(m["content"])
+        m["role"] == "assistant" && (text = replace(text, r"<think>.*?</think>\s*"s => ""))
+        print(io, "<|im_start|>", m["role"], "\n", text, "<|im_end|>\n")
+    end
+    print(io, "<|im_start|>assistant\n")
+    enable_thinking === true || print(io, "<think>\n\n</think>\n\n")
+    String(take!(io))
 end
+
+reply_channels(::Config) = (start = :content, markers = ("<think>" => :reasoning, "</think>" => :content))
+
+register_family!(Qwen35, "qwen3_5", "qwen3_5_text";
+    architectures = ("Qwen3_5ForConditionalGeneration", "Qwen3_5ForCausalLM"))
 
 end

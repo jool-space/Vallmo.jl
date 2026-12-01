@@ -111,3 +111,5 @@ function llamacpp_qwen35(g::GGUF)
     end
     return cj, AdaptedTensors(g, d)
 end
+
+register_gguf!("qwen35", llamacpp_qwen35)

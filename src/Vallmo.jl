@@ -4,14 +4,14 @@ module Vallmo
 # the model takes.
 include("safetensors/safetensors.jl")
 include("gguf/gguf.jl")
-include("gguf/llamacpp.jl")
 include("microscaling.jl")
 include("checkpoint.jl")
+include("gguf/llamacpp.jl")
 public safetensors, GGUF, open_checkpoint, config
 
-# The model, as plain array code.
-include("model.jl")
+# The model corpus, as plain array code.
 include("chat.jl")
+include("model.jl")
 public forward!, loss, chat_prompt, reply_channels
 
 # Generation on the model, run by a backend: eager here, Tempest and Reactant

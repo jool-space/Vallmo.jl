@@ -1,8 +1,8 @@
-# inkling2.jl — Inkling 2 Loop (Thinking Machines) as array code, under the
-# contract of model.jl. The reference is transformers' `modeling_inkling2_loop`.
+# models/inkling2.jl — Inkling 2 Loop (Thinking Machines) as array code, under
+# the contract of model.jl. The reference is transformers' `modeling_inkling2_loop`.
 #
-#   weights    the checkpoint's own tree, `tree(st).model.llm`, its quantized
-#              experts dequantized (`model_weights`)
+#   weights    the checkpoint's own tree, `tree(st).model.llm` (or `tree(st).model`),
+#              its quantized experts dequantized on placement (`model_weights`)
 #   config     an `Inkling2.Config`, `config(cj; Ctx)` (checkpoint.jl)
 #   states     one per layer application, in the order they run (the
 #              prelude's, each pass's through the core, the coda's), each of
@@ -27,13 +27,13 @@
 module Inkling2
 
 using Einops
-import ..wide, ..sigmoid, ..linear, ..rms, ..tree, ..Tree, ..stored
-import ..forward!, ..trunk!, ..head, ..with_ctx, ..states, ..model_weights, ..embedding, ..prefill_chunks
+import ..wide, ..sigmoid, ..softcap, ..linear, ..linear32, ..rms, ..topk, ..gather_rows, ..tree, ..Tree, ..stored, ..content_text
+import ..trunk!, ..head, ..with_ctx, ..states, ..model_weights, ..embedding, ..chat_prompt, ..reply_channels, ..register_family!
 
 # A config is constants, every field a number or a tuple of them: a compiler
 # takes an array among a call's arguments, a config's fields too, for an
 # input it traces.
-Base.@kwdef struct Config
+Base.@kwdef struct Config{L}
     D::Int
     eps::Float32
     # (H, Hkv, Dh) of the full-attention and of the sliding-window layers
@@ -55,8 +55,9 @@ Base.@kwdef struct Config
     up_cap::Float32
     logit_cap::Float32
     vocab::Int
-    # each physical layer: is its attention a sliding window's
-    sliding::Tuple{Vararg{Bool}}
+    # each physical layer: is its attention a sliding window's (concrete NTuple
+    # so both Tempest and Reactant trace Config as constants)
+    sliding::NTuple{L, Bool}
     # the core's first and last physical layer
     core::NTuple{2, Int}
     passes::Int
@@ -65,11 +66,12 @@ Base.@kwdef struct Config
 end
 
 function config(cj; Ctx)
-    tc = cj["text_config"]
+    tc = get(cj, "text_config", cj)
     loop = tc["loop_config"]
     L = Int(tc["num_hidden_layers"])
     local_ids = Set(Int.(tc["local_layer_ids"]))
-    Config(;
+    eos = something(get(cj, "eos_token_id", nothing), get(tc, "eos_token_id", nothing))
+    Config{L}(;
         D = Int(tc["hidden_size"]),
         eps = Float32(tc["rms_norm_eps"]),
         full = (Int(tc["num_attention_heads"]), Int(tc["num_key_value_heads"]), Int(tc["head_dim"])),
@@ -93,18 +95,13 @@ function config(cj; Ctx)
         sliding = ntuple(i -> (i - 1) in local_ids, L),
         core = (Int(loop["core_start"]) + 1, Int(loop["core_end"])),
         passes = Int(loop["num_passes"]),
-        eos = Int32(cj["eos_token_id"] + 1),
+        eos = Int32(eos + 1),
         Ctx,
     )
 end
 
-with_ctx(cfg::Config, Ctx) = Config(; (k => k === :Ctx ? Ctx : getfield(cfg, k) for k in fieldnames(Config))...)
+with_ctx(cfg::Config{L}, Ctx) where {L} = Config{L}(; (k => k === :Ctx ? Ctx : getfield(cfg, k) for k in fieldnames(Config))...)
 embedding(w, ::Config) = w.embed.weight
-
-# Each token of a call gathers its own experts' weights (`moe`), so a chunk
-# of 64 costs four of 16 (560 ms a 16 through Tempest on the GB10) and
-# prepares longer: 16 is the longest worth a program.
-prefill_chunks(::Config) = (16, 1)
 
 # The physical layer of each layer application, in the order they run.
 core_layers(cfg) = cfg.core[1]:cfg.core[2]
@@ -129,11 +126,6 @@ end
 
 # Inkling's norm weighs by w.
 rmsnorm(x, w, eps) = eltype(w).(rms(x, eps) .* wide(w))
-softcap(x, cap) = cap * tanh(wide(x) / cap)
-
-# The products the reference keeps in Float32 though their weights are
-# stored narrower: the router and the controllers' gates.
-linear32(W, x) = @einsum(wide(W), wide(x), "i o, i ... -> o ...")
 
 # Each head scaled down to length `threshold` where it is longer.
 clip(x, threshold) = (y = wide(x); y .* min.(1, threshold ./ (sqrt.(@reduce(sum, abs2.(y), "d ... -> 1 ...")) .+ 1.0f-6)))
@@ -270,24 +262,13 @@ end
 
 # ── mixture of experts ───────────────────────────────────────────────────────
 
-# The positions of the n largest along the first axis, (n, ...).
-function largest(x, n)
-    picked = map(1:n) do _
-        _, at = findmax(x; dims = 1)
-        i = getindex.(at, 1)
-        x = ifelse.(axes(x, 1) .== i, typemin(eltype(x)), x)
-        i
-    end
-    vcat(picked...)
-end
-
 # Each token goes to the experts whose sigmoid scores plus the router's bias
 # are largest, and returns their outputs weighed by the scores, normalized and
 # scaled. An expert's w13 interleaves its gate's and up projection's rows.
 function moe(w, cfg, x)
     scores = sigmoid.(linear32(w.gate.weight, x))
-    chosen = largest(scores .+ wide(w.gate.bias), cfg.chosen)
-    weights = getindex.(Ref(scores), chosen, @rearrange(axes(x, 2), "t -> 1 t 1"), @rearrange(axes(x, 3), "b -> 1 1 b"))
+    chosen = topk(scores .+ wide(w.gate.bias), cfg.chosen)
+    weights = gather_rows(scores, chosen)
     weights = weights ./ (@reduce(sum, weights, "k t b -> 1 t b") .+ 1.0f-20) .* cfg.route_scale
 
     w13 = w.experts.w13_weight[:, :, chosen]
@@ -309,13 +290,19 @@ end
 function layer!(state, lw, queries, cfg, x, blocks, positions, boundary, sliding, messages)
     (; eps) = cfg
     mixed = queries.attn === nothing ? @rearrange(wide(x), "d t b -> d 1 t b") : depth(blocks, x, queries.attn, eps)
-    inputs = Tuple(mixed[:, min(j, size(mixed, 2)), :, :] for j in 1:3)
+    nm = size(mixed, 2)
+    inputs = (mixed[:, 1, :, :], mixed[:, min(2, nm), :, :], mixed[:, min(3, nm), :, :])
     if messages !== nothing
-        controllers = (lw.controllers.attn, lw.controllers.k, lw.controllers.v)
-        inputs = Tuple(control(controllers[j], inputs[j], messages[:, j, :, :], eps) for j in 1:3)
+        inputs = (
+            control(lw.controllers.attn, inputs[1], messages[:, 1, :, :], eps),
+            control(lw.controllers.k, inputs[2], messages[:, 2, :, :], eps),
+            control(lw.controllers.v, inputs[3], messages[:, 3, :, :], eps),
+        )
     end
     norms = sliding ? (lw.attn_norm, lw.attn_norm, lw.attn_norm) : (lw.q_input_norm, lw.k_input_norm, lw.v_input_norm)
-    xq, xk, xv = (rmsnorm(inputs[j], norms[j].weight, eps) for j in 1:3)
+    xq = rmsnorm(inputs[1], norms[1].weight, eps)
+    xk = rmsnorm(inputs[2], norms[2].weight, eps)
+    xv = rmsnorm(inputs[3], norms[3].weight, eps)
     h = attention!(state, lw.attn, cfg, xq, xk, xv, positions, sliding)
     h = wide(convolve!(state.aconv, lw.attn_sconv.weight, h))
 
@@ -383,13 +370,6 @@ end
 
 logits!(w, cfg, states, tokens, positions) = head(w, cfg, trunk!(w, cfg, states, tokens, positions))
 
-function forward!(w, cfg::Config, states, tokens, positions)
-    # The token is the largest logit's row as the MoE finds its experts:
-    # `mapslices(argmax, ...)` indexes scalars on a GPU array.
-    logits = head(w, cfg, trunk!(w, cfg, states, tokens, positions)[:, end, :])
-    Int32.(vec(largest(logits, 1)))
-end
-
 # ── the checkpoint ───────────────────────────────────────────────────────────
 
 # The model's weights among a checkpoint's tensors: the language model's,
@@ -397,11 +377,56 @@ end
 # first 20 layers, MXFP8 in its last 4) or dense, their dense values in the
 # checkpoint's own type.
 function model_weights(tensors, cfg::Config)
-    llm = tree(tensors).model.llm
+    whole = tree(tensors)
+    llm = hasproperty(whole.model, :llm) ? whole.model.llm : whole.model
     T = eltype(llm.embed.weight)
     experts(e) = Tree((; w13_weight = stored(e, :w13_weight, T), w2_weight = stored(e, :w2_weight, T)))
     layers = [merge(l, (; mlp = merge(l.mlp, (; experts = experts(l.mlp.experts))))) for l in llm.layers]
     merge(llm, (; layers))
 end
+
+# ── chat ─────────────────────────────────────────────────────────────────────
+
+const ROLES = Dict("user" => "<|message_user|>", "assistant" => "<|message_model|>",
+                   "system" => "<|message_system|>", "tool" => "<|message_tool|>")
+const EFFORTS = Dict("none" => 0.0, "minimal" => 0.1, "low" => 0.2, "medium" => 0.7,
+                     "high" => 0.9, "xhigh" => 0.99, "max" => 0.99)
+
+# A reply is messages of the model's: `<|message_model|>`, then
+# `<|content_thinking|>` or `<|content_text|>` and the message's text, closed
+# by `<|end_message|>`.
+reply_channels(::Config) = (start = :none,
+    markers = ("<|content_thinking|>" => :reasoning, "<|content_text|>" => :content, "<|end_message|>" => :none))
+
+function chat_prompt(::Config, messages; reasoning_effort = nothing, _...)
+    effort = reasoning_effort === nothing ? 0.9 :
+             reasoning_effort isa AbstractString ? EFFORTS[strip(reasoning_effort)] : Float64(reasoning_effort)
+    0 <= effort <= 0.99 || throw(ArgumentError("reasoning_effort must be in [0, 0.99], not $effort"))
+    effort_line = "<|message_system|><|content_text|>Thinking effort level: $(effort == 0 ? "0" : effort)<|end_message|>"
+    io = IOBuffer()
+    said = false
+    for m in messages
+        role = m["role"]
+        haskey(ROLES, role) || throw(ArgumentError("unknown message role $(repr(role))"))
+        role == "system" || said || (print(io, effort_line); said = true)
+        head = ROLES[role]
+        thought = get(m, "reasoning_content", nothing)
+        role == "assistant" && !isnothing(thought) && !isempty(thought) &&
+            print(io, head, "<|content_thinking|>", thought, "<|end_message|>")
+        content = m["content"]
+        # An assistant's empty text beside its thought is not written.
+        texts = content isa AbstractString ? (isempty(content) && !isnothing(thought) && !isempty(thought) ? () : (content,)) :
+                (p["text"] for p in content if get(p, "type", "text") in ("text", "input_text"))
+        for text in texts
+            print(io, head, "<|content_text|>", text, "<|end_message|>")
+        end
+        role == "assistant" && print(io, "<|content_model_end_sampling|>")
+    end
+    said || print(io, effort_line)
+    String(take!(io))
+end
+
+register_family!(Inkling2, "inkling2_loop", "inkling2_loop_text";
+    architectures = ("Inkling2LoopForConditionalGeneration", "Inkling2LoopForCausalLM"))
 
 end
