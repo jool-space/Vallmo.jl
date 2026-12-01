@@ -70,6 +70,7 @@ end
         W = rt["float32_35"]
         @test W isa Matrix{Float32}
         @test size(W) == (5, 3)                          # header's [3, 5], reversed
+        @test Vallmo.prefetch(W) === W
         @test W == reshape(Float32.(0:14), 5, 3)
         @test strides(W) == (1, 5)                       # honest contiguous Array
 
@@ -206,4 +207,12 @@ end
         @test_throws ErrorException Vallmo.tree(Dict("a" => [1], "a.b" => [2]))
     end
 
+end
+
+# Parameterized corpus conformance across every registered model family and
+# available backend (Eager, Tempest, and Reactant when present).
+module CorpusTests
+include("corpus.jl")
+Base.find_package("Tempest") === nothing ? @info("Tempest not found: its backend's test skipped") : include("tempest.jl")
+Base.find_package("Reactant") === nothing ? @info("Reactant not found: its backend's test skipped") : include("reactant.jl")
 end

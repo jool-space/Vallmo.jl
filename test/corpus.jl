@@ -1,0 +1,269 @@
+# corpus.jl — parameterized conformance suite run identically over every model
+# family in Vallmo's corpus, plus family-specific checks (untied heads, chat
+# templates, block-scaled weights, checkpoint dispatch).
+
+using Test
+using Random
+using BFloat16s: BFloat16
+using Vallmo
+using Vallmo: Float8_E4M3FN
+
+include("models/llama.jl")
+include("models/qwen35.jl")
+include("models/inkling2.jl")
+
+struct CorpusCase
+    name::String
+    cj::Dict{String, Any}
+    st::Dict{String, Array}
+    cfg::Any
+    vocab::Int
+    T::Int
+    P::Int
+    lengths::NTuple{3, Int}
+    prompts::Vector{Vector{Int32}}
+end
+
+function build_corpus()
+    cases = CorpusCase[]
+
+    lcj, lst = tiny_llama_checkpoint()
+    lcfg = Vallmo.config(lcj; Ctx = 24)
+    lvocab = size(lst["model.embed_tokens.weight"], 2)
+    lprompts = [Int32.(rand(MersenneTwister(b + 20), 1:lvocab, n)) for (b, n) in enumerate((7, 2, 5))]
+    push!(cases, CorpusCase("Llama", lcj, lst, lcfg, lvocab, 6, 4, (6, 2, 4), lprompts))
+
+    qcj, qst = tiny_qwen35_checkpoint()
+    qcfg = Vallmo.config(qcj; Ctx = 24)
+    qvocab = size(qst["model.language_model.embed_tokens.weight"], 2)
+    qprompts = [Int32.(rand(MersenneTwister(b), 1:qvocab, n)) for (b, n) in enumerate((7, 2, 5))]
+    push!(cases, CorpusCase("Qwen3.5", qcj, qst, qcfg, qvocab, 6, 4, (6, 2, 4), qprompts))
+
+    icj, ist = tiny_inkling_checkpoint()
+    icfg = Vallmo.config(icj; Ctx = 24)
+    ivocab = icfg.vocab
+    iprompts = [Int32.(rand(MersenneTwister(b + 10), 1:ivocab, n)) for (b, n) in enumerate((7, 2, 5))]
+    push!(cases, CorpusCase("Inkling-2", icj, ist, icfg, ivocab, 9, 5, (6, 2, 4), iprompts))
+
+    cases
+end
+
+const CORPUS = build_corpus()
+const NEVER_EOS = Int32(0)
+
+typed_weights(c::CorpusCase, T) = Vallmo.model_weights(Dict(k => T.(x) for (k, x) in c.st), c.cfg)
+corpus_model(c::CorpusCase, T; backend = Vallmo.Eager()) = Vallmo.Model(typed_weights(c, T), c.cfg; backend)
+
+sequence_states(s, b) = map(l -> map(x -> selectdim(x, ndims(x), b:b), l), s)
+together_states(ss...) = map((ls...) -> map((xs...) -> cat(xs...; dims = ndims(first(xs))), ls...), ss...)
+agree_states(a, b; rtol) = all(isapprox(x, y; rtol) for (x, y) in zip(Vallmo.arrays(a), Vallmo.arrays(b)))
+
+function run_step!(w, cfg, s, tokens, positions)
+    (Vallmo.forward!(w, cfg, s, tokens, positions), s)
+end
+
+function run_decoded!(w, cfg, s, tokens, positions)
+    next = nothing
+    for t in axes(tokens, 1)
+        next = Vallmo.forward!(w, cfg, s, tokens[t:t, :], positions[t:t, :])
+    end
+    next, s
+end
+
+@testset "corpus semantics (eager)" for c in CORPUS
+    w = typed_weights(c, Float64)
+    cfg, T, B = c.cfg, c.T, 3
+    empty_s(El, nB) = Vallmo.states(cfg, nB, zeros(El, 0))
+    tokens = Int32.(rand(MersenneTwister(1), 1:c.vocab, T, B))
+    positions = repeat(Int32.(1:T), 1, B)
+
+    next, st_whole = run_step!(w, cfg, empty_s(Float64, B), tokens, positions)
+
+    @testset "each sequence of a batch is that sequence alone" begin
+        for b in 1:B
+            next1, s1 = run_step!(w, cfg, empty_s(Float64, 1), tokens[:, b:b], positions[:, b:b])
+            @test next1 == next[b:b]
+            @test agree_states(s1, sequence_states(st_whole, b); rtol = 1e-12)
+        end
+    end
+
+    @testset "sequences of different lengths step together" begin
+        alone = [last(run_step!(w, cfg, empty_s(Float64, 1), tokens[1:n, b:b], positions[1:n, b:b]))
+                 for (b, n) in enumerate(c.lengths)]
+        more = Int32.(rand(MersenneTwister(2), 1:c.vocab, 3, B))
+        at = Int32.(reduce(hcat, [n+1:n+3 for n in c.lengths]))
+        next3, s3 = run_decoded!(w, cfg, together_states(alone...), more, at)
+        for b in 1:B
+            next1, s1 = run_decoded!(w, cfg, alone[b], more[:, b:b], at[:, b:b])
+            @test next1 == next3[b:b]
+            @test agree_states(s1, sequence_states(s3, b); rtol = 1e-12)
+        end
+    end
+
+    @testset "a prefill is its tokens one at a time" begin
+        next1, s1 = run_decoded!(w, cfg, empty_s(Float64, B), tokens, positions)
+        @test next1 == next
+        @test agree_states(s1, st_whole; rtol = 1e-10)
+    end
+
+    @testset "a prefill resumed over kept states is the whole prefill" begin
+        _, kept = run_step!(w, cfg, empty_s(Float64, B), tokens[1:c.P, :], positions[1:c.P, :])
+        next2, s2 = run_step!(w, cfg, kept, tokens[c.P+1:T, :], positions[c.P+1:T, :])
+        @test next2 == next
+        @test agree_states(s2, st_whole; rtol = 1e-10)
+    end
+
+    @testset "Float32 follows Float64" begin
+        w32 = typed_weights(c, Float32)
+        logits64 = Vallmo.head(w, cfg, Vallmo.trunk!(w, cfg, empty_s(Float64, B), tokens, positions))
+        logits32 = Vallmo.head(w32, cfg, Vallmo.trunk!(w32, cfg, empty_s(Float32, B), tokens, positions))
+        @test maximum(abs.(logits32 .- logits64)) <= 1e-4 * maximum(abs.(logits64))
+        @test Vallmo.loss(w32, cfg, tokens) ≈ Vallmo.loss(w, cfg, tokens) rtol = 1e-4
+    end
+
+    @testset "loss matches cross-entropy of logits" begin
+        logits = Vallmo.head(w, cfg, Vallmo.trunk!(w, cfg, empty_s(Float64, B), tokens, positions))
+        entropy(t, b) = log(sum(exp, logits[:, t, b])) - logits[tokens[t+1, b], t, b]
+        @test Vallmo.loss(w, cfg, tokens) ≈ sum(entropy(t, b) for t in 1:T-1, b in 1:B) / ((T - 1) * B) rtol = 1e-12
+        @test Vallmo.loss(w, cfg, tokens) ≈ sum(Vallmo.loss(w, cfg, tokens[:, b:b]) for b in 1:B) / B rtol = 1e-12
+    end
+end
+
+@testset "corpus engine" for c in CORPUS
+    m = corpus_model(c, Float64)
+
+    @testset "batch matches individual generation and chunk=(1,)" begin
+        together = Vallmo.generate(m, c.prompts; max_new = 5, eos = NEVER_EOS, chunks = (4, 1))
+        @test together == [only(Vallmo.generate(m, [p]; max_new = 5, eos = NEVER_EOS, chunks = (4, 1))) for p in c.prompts]
+        @test together == Vallmo.generate(m, c.prompts; max_new = 5, eos = NEVER_EOS, chunks = (1,))
+        @test all(length.(together) .== 5)
+    end
+
+    @testset "each generated token matches forward! from empty states" begin
+        p = c.prompts[1]
+        new = only(Vallmo.generate(m, [p]; max_new = 4, eos = NEVER_EOS, chunks = (4, 1)))
+        for k in eachindex(new)
+            seq = [p; new[1:k-1]]
+            n = length(seq)
+            s = Vallmo.states(m, 1)
+            @test only(Vallmo.forward!(m.weights, c.cfg, s, reshape(seq, n, 1), reshape(Int32.(1:n), n, 1))) == new[k]
+        end
+    end
+
+    @testset "prefill resumed from kept states" begin
+        p = [c.prompts[1]; c.prompts[3]]
+        whole = Vallmo.states(m, 1)
+        token = Vallmo.prefill!(m, whole, p; chunks = (4, 1))
+        parts = Vallmo.states(m, 1)
+        Vallmo.prefill!(m, parts, p[1:7]; chunks = (4, 1))
+        @test Vallmo.prefill!(m, parts, p[8:end]; from = 7, chunks = (4, 1)) == token
+        @test all(collect(Vallmo.arrays(parts)) .≈ collect(Vallmo.arrays(whole)))
+    end
+
+    @testset "streaming callback and stop conditions" begin
+        seen = Tuple{Int, Int32}[]
+        @test Vallmo.generate((b, t) -> push!(seen, (b, t)), m, c.prompts; max_new = 3, eos = NEVER_EOS, chunks = (4, 1)) === nothing
+        @test [last.(filter(s -> first(s) == b, seen)) for b in 1:3] ==
+              Vallmo.generate(m, c.prompts; max_new = 3, eos = NEVER_EOS, chunks = (4, 1))
+
+        ahead = Vallmo.generate(m, c.prompts; max_new = 5, eos = NEVER_EOS, chunks = (4, 1))
+        eos = ahead[1][3]
+        stops = Vallmo.generate(m, c.prompts; max_new = 5, eos, chunks = (4, 1))
+        for (a, s) in zip(ahead, stops)
+            at = findfirst(==(eos), a)
+            @test s == (at === nothing ? a : a[1:at])
+        end
+        @test length.(Vallmo.generate(m, c.prompts; max_new = 2, eos = NEVER_EOS, chunks = (4, 1))) == [2, 2, 2]
+        long = [Int32.(rand(MersenneTwister(9), 1:c.vocab, 22)), c.prompts[2]]
+        @test length.(Vallmo.generate(m, long; max_new = 10, eos = NEVER_EOS, chunks = (4, 1))) == [3, 10]
+    end
+end
+
+@testset "family registry and family-specific checks" begin
+    l = CORPUS[1]
+    q = CORPUS[2]
+    i = CORPUS[3]
+
+    @testset "Llama untied head, RoPE variants, eos vector, and chat template" begin
+        untied = merge(l.cj, Dict("tie_word_embeddings" => false, "eos_token_id" => [128001, 128009]))
+        emb = l.st["model.embed_tokens.weight"]
+        tensors = merge(l.st, Dict("lm_head.weight" => emb[:, end:-1:1]))
+        cfgu = Vallmo.config(untied; Ctx = 16)
+        @test cfgu.eos == Int32(128002)
+        w = typed_weights(l, Float64)
+        wu = Vallmo.model_weights(Dict(k => Float64.(x) for (k, x) in tensors), cfgu)
+        tokens = Int32.(rand(MersenneTwister(1), 1:l.vocab, 6, 3))
+        positions = repeat(Int32.(1:6), 1, 3)
+        tied = Vallmo.forward!(w, l.cfg, Vallmo.states(l.cfg, 3, zeros(Float64, 0)), tokens, positions)
+        @test Vallmo.forward!(wu, cfgu, Vallmo.states(cfgu, 3, zeros(Float64, 0)), tokens, positions) == Int32(l.vocab + 1) .- tied
+
+        # Unscaled RoPE (Llama 2 / 3.0) runs cleanly too.
+        plain_cj = delete!(copy(l.cj), "rope_scaling")
+        plain_cfg = Vallmo.config(plain_cj; Ctx = 16)
+        @test plain_cfg.rope_factor == 1.0
+        @test length(Vallmo.forward!(w, plain_cfg, Vallmo.states(plain_cfg, 3, zeros(Float64, 0)), tokens, positions)) == 3
+
+        msgs = [Dict("role" => "user", "content" => "Hi")]
+        @test Vallmo.chat_prompt(l.cfg, msgs) ==
+              "<|begin_of_text|><|start_header_id|>user<|end_header_id|>\n\nHi<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n"
+    end
+
+    @testset "architectures guard and flat text_config" begin
+        bad = merge(q.cj, Dict("architectures" => ["DFlashDraftModel"]))
+        @test_throws ErrorException Vallmo.config(bad; Ctx = 16)
+
+        flat = merge(q.cj["text_config"], Dict("model_type" => "qwen3_5_text", "tie_word_embeddings" => true))
+        @test Vallmo.config(flat; Ctx = 16) == Vallmo.config(q.cj; Ctx = 16)
+    end
+
+    @testset "Qwen3.5 untied lm_head and chat template" begin
+        untied = merge(q.cj, Dict("tie_word_embeddings" => false))
+        emb = q.st["model.language_model.embed_tokens.weight"]
+        tensors = merge(q.st, Dict("lm_head.weight" => emb[:, end:-1:1]))
+        cfgu = Vallmo.config(untied; Ctx = 16)
+        w = typed_weights(q, Float64)
+        wu = Vallmo.model_weights(Dict(k => Float64.(x) for (k, x) in tensors), cfgu)
+        tokens = Int32.(rand(MersenneTwister(1), 1:q.vocab, 6, 3))
+        positions = repeat(Int32.(1:6), 1, 3)
+        tied = Vallmo.forward!(w, q.cfg, Vallmo.states(q.cfg, 3, zeros(Float64, 0)), tokens, positions)
+        @test Vallmo.forward!(wu, cfgu, Vallmo.states(cfgu, 3, zeros(Float64, 0)), tokens, positions) == Int32(q.vocab + 1) .- tied
+
+        msgs = [Dict("role" => "user", "content" => "Hi")]
+        @test endswith(Vallmo.chat_prompt(q.cfg, msgs), "<|im_start|>assistant\n")
+        @test endswith(Vallmo.chat_prompt(q.cfg, msgs; enable_thinking = false), "<think>\n\n</think>\n\n")
+        @test Vallmo.reply_channels(q.cfg).start === :content
+    end
+
+    @testset "Inkling-2 applications, chat template, and block-scaled experts" begin
+        @test length(Vallmo.states(i.cfg, 1, zeros(Float64, 0))) == length(Vallmo.Inkling2.applications(i.cfg)) == 2 + 2 * 2 + 2
+
+        ask = [Dict("role" => "user", "content" => "What is the capital of France? Answer in one sentence.")]
+        @test Vallmo.chat_prompt(i.cfg, ask) == "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|>" *
+            "<|message_user|><|content_text|>What is the capital of France? Answer in one sentence.<|end_message|>"
+        @test startswith(Vallmo.chat_prompt(i.cfg, ask; reasoning_effort = "none", stream = true),
+                         "<|message_system|><|content_text|>Thinking effort level: 0<|end_message|><|message_user|>")
+        turn = [ask; Dict("role" => "assistant", "content" => "Paris.", "reasoning_content" => "Easy.")]
+        @test endswith(Vallmo.chat_prompt(i.cfg, turn), "<|message_model|><|content_thinking|>Easy.<|end_message|>" *
+            "<|message_model|><|content_text|>Paris.<|end_message|><|content_model_end_sampling|>")
+        @test Vallmo.reply_channels(i.cfg).start === :none
+
+        E2M1 = Float32[0, 0.5, 1, 1.5, 2, 3, 4, 6, -0.0, -0.5, -1, -1.5, -2, -3, -4, -6]
+        nvfp4(q, j, r, e) = (byte = q.codes[(j + 1) ÷ 2, r, e]; code = isodd(j) ? byte & 0x0f : byte >> 4;
+            BFloat16(E2M1[code + 1] * Float32(q.scales[(j - 1) ÷ 16 + 1, r, e]) * q.factor[e]))
+        mxfp8(q, j, r, e) = BFloat16(Float32(q.values[j, r, e]) * exp2(Float32(q.scales[(j - 1) ÷ 32 + 1, r, e]) - 127))
+
+        rng = MersenneTwister(3)
+        cols, rows, E = 64, 5, 3
+        scale = reinterpret(Float8_E4M3FN, rand(rng, 0x30:0x60, cols ÷ 16, rows, E))
+        qblk = Vallmo.NVFP4{BFloat16}(rand(rng, UInt8, cols ÷ 2, rows, E), scale, rand(rng, Float32, E))
+        @test Vallmo.dense(qblk) == [nvfp4(qblk, j, r, e) for j in 1:cols, r in 1:rows, e in 1:E]
+        mblk = Vallmo.MXFP8{BFloat16}(reinterpret(Float8_E4M3FN, rand(rng, 0x00:0x7e, cols, rows, E)), rand(rng, 0x70:0x80, cols ÷ 32, rows, E))
+        @test Vallmo.dense(mblk) == [mxfp8(mblk, j, r, e) for j in 1:cols, r in 1:rows, e in 1:E]
+
+        node = Vallmo.tree(Dict("w" => qblk.codes, "w_scale" => qblk.scales, "w_amax" => 2qblk.factor,
+                                "w_outer_scale_denominator" => Float32[2], "v" => mblk.values, "v_scale" => mblk.scales, "u" => [1.0]))
+        @test Vallmo.dense(Vallmo.stored(node, :w, BFloat16)) == Vallmo.dense(qblk)
+        @test Vallmo.dense(Vallmo.stored(node, :v, BFloat16)) == Vallmo.dense(mblk)
+        @test Vallmo.stored(node, :u, BFloat16) == [1.0]
+    end
+end

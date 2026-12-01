@@ -1,123 +1,102 @@
-# server.jl — `/v1/chat/completions` over the captured decode; what
-# `vallmo serve` runs. The engine's canonical interface, vLLM-style:
-# HTTP + the Bop tokenizer over generate_captured!, nothing else.
+# server.jl — `/v1/chat/completions` over Vallmo's engine; what `vallmo
+# serve` runs. HTTP and the Bop tokenizer over `Vallmo.prefill!` and
+# `Vallmo.decode!`, nothing else: the model is compiled by whichever backend
+# the engine is given.
 #
-# One model, one GPU worker, one queue: requests serialize through a
-# `Channel{Job}` into the worker task that owns the model, so the HTTP
-# layer never touches the GPU. The worker holds a single `CaptureSession` —
-# warmup and graph capture are paid on the first request, every later
-# request replays the same graph from token 1 (same buffers, same
-# addresses). Decoding is greedy (lm_head_argmax!); sampling params are
-# accepted and ignored. The tokenizer (Bop) is pure Julia and safe to
-# share across handler threads; the GPU stays serialized via the queue.
+# One model, one worker, one queue: requests serialize through a
+# `Channel{Job}` into the worker task that owns the model, so the HTTP layer
+# never touches the device. Decoding is greedy; sampling parameters are
+# accepted and ignored. The tokenizer (Bop) is pure Julia and safe to share
+# across handler threads.
 
-import CUDACore
+import Vallmo
 import HTTP
 import JSON
 import Bop
 
-# ── chat template (Qwen3.5) ──────────────────────────────────────────────────
-
-content_text(c::AbstractString) = String(c)
-content_text(parts::AbstractVector) =
-    join(p["text"] for p in parts if get(p, "type", "text") == "text")
-
-# History never carries thought: the template strips assistant think blocks.
-strip_think(s) = replace(s, r"<think>.*?</think>\s*"s => "")
-
-# enable_think=false prefills an empty think block after the assistant
-# header — the model sees thinking as already over and answers directly
-# (the same trick the official template's enable_thinking=false uses).
-function render_chat(messages; enable_think::Bool=true)
-    io = IOBuffer()
-    for m in messages
-        role = m["role"]
-        text = content_text(m["content"])
-        role == "assistant" && (text = strip_think(text))
-        print(io, "<|im_start|>", role, "\n", text, "<|im_end|>\n")
-    end
-    print(io, "<|im_start|>assistant\n")
-    enable_think || print(io, "<think>\n\n</think>\n\n")
-    return String(take!(io))
-end
-
-# ── the GPU worker ───────────────────────────────────────────────────────────
+# ── the worker ───────────────────────────────────────────────────────────────
 
 struct Job
-    ids     :: Matrix{Int32}   # (T, 1) host, 1-based; the worker moves it over
+    ids     :: Vector{Int32}   # 1-based
     max_new :: Int
     out     :: Channel{Any}    # (:delta, str)… then (:done, meta) | (:error, msg)
 end
 
-# Streaming decodes the whole accumulated sequence each poll and emits the
+copy_states!(to, from) = foreach(copyto!, Vallmo.arrays(to), Vallmo.arrays(from))
+empty_states!(s) = foreach(x -> fill!(x, zero(eltype(x))), Vallmo.arrays(s))
+
+# Streaming decodes the whole accumulated sequence each token and emits the
 # byte-suffix beyond what was already sent — append-only for byte-level BPE,
-# except a trailing replacement char (a token split mid-UTF-8), which is
+# except a trailing incomplete codepoint (a token split mid-UTF-8), which is
 # withheld until its partner token lands.
-function serve_worker(model, gen, tok, session, jobs)
-    # Prefix cache, one conversation slot: `snap` is the recurrent state
-    # right after prefilling `cached` (think-blocks are stripped from
-    # history by the template, so the *generated* sequence is never a
-    # prefix of the next prompt — the post-prefill state is). A request
-    # whose ids strictly extend `cached` restores and prefills only the
-    # suffix; anything else resets and prefills in full.
+# The reply is read into its family's channels (`Vallmo.reply_channels`):
+# a marker token switches the channel, and each channel streams its own text.
+function serve_worker(model, tok, jobs)
+    # Prefix cache, one conversation slot: `snap` holds the states right after
+    # prefilling `cached` (think blocks are stripped from history by the
+    # template, so the generated sequence is never a prefix of the next
+    # prompt; the prompt is). A request whose ids strictly extend `cached`
+    # starts from `snap` and prefills only the rest; any other starts empty.
+    states, snap = Vallmo.states(model, 1), Vallmo.states(model, 1)
     cached = Int32[]
-    snap = nothing
+    eos = model.config.eos
+    channels = Vallmo.reply_channels(model.config)
+    marker = Dict(Int32(only(Bop.encode(tok, text).ids) + 1) => channel for (text, channel) in channels.markers)
     for job in jobs
         try
-            ids_h = vec(job.ids)
+            ids = job.ids
             Tc = length(cached)
-            hit = snap !== nothing && 0 < Tc < length(ids_h) &&
-                  Base.view(ids_h, 1:Tc) == cached   # Base.: Tachikoma claims `view`
-            if hit
-                Vallmo.restore!(model, snap)
+            if 0 < Tc < length(ids) && Base.view(ids, 1:Tc) == cached   # Base.: Tachikoma claims `view`
+                copy_states!(states, snap)
             else
-                Vallmo.reset!(model)
+                empty_states!(states)
                 Tc = 0
             end
             cached = Int32[]        # invalid until the new snapshot lands
-            on_prefilled = () -> begin
-                snap = snap === nothing ? Vallmo.snapshot(model) :
-                                          Vallmo.snapshot!(snap, model)
-                cached = ids_h
-            end
-            ids = CUDACore.CuMatrix{Int32}(reshape(ids_h[Tc+1:end], :, 1))
-            acc = Int32[]
-            hit_eos = false
-            sent = ""
-            emit! = function ()
-                full = Bop.decode(tok, acc .- 1)
+            t0 = time()
+            next = Vallmo.prefill!(model, states, ids[Tc+1:end]; from = Tc)
+            prefill_s = time() - t0
+            copy_states!(snap, states)
+            cached = ids
+            Tc > 0 && @info "prefix cache: reused $Tc tokens, prefilled $(length(ids) - Tc)"
+
+            said = Dict(:reasoning => Int32[], :content => Int32[])
+            sent = Dict(:reasoning => "", :content => "")
+            channel, made, hit_eos = channels.start, 0, false
+            emit! = function (channel)
+                full = Bop.decode(tok, said[channel] .- 1)
                 # Byte-level BPE token boundaries can split a codepoint:
-                # Bop.decode then passes the raw incomplete bytes through
-                # (no '�' substitution), so trim by validity, not by char.
+                # Bop.decode then passes the raw incomplete bytes through,
+                # so trim by validity, not by char.
                 safe = full
                 while !isempty(safe)
                     c = safe[lastindex(safe)]
                     (c == '�' || !isvalid(c)) || break
                     safe = safe[1:prevind(safe, lastindex(safe))]
                 end
-                if startswith(safe, sent) && ncodeunits(safe) > ncodeunits(sent)
-                    put!(job.out, (:delta, safe[ncodeunits(sent)+1:end]))
-                    sent = safe
+                if startswith(safe, sent[channel]) && ncodeunits(safe) > ncodeunits(sent[channel])
+                    put!(job.out, (:delta, channel => safe[ncodeunits(sent[channel])+1:end]))
+                    sent[channel] = safe
                 end
             end
-            on_tokens = function (chunk)
-                hit_eos && return
-                for t in vec(chunk)
-                    t == model.eos && (hit_eos = true; break)
-                    push!(acc, t)
+            t1 = time()
+            Vallmo.decode!(model, states, [next], [length(ids)]; max_new = job.max_new, eos) do _, t
+                t == eos && (hit_eos = true; return)
+                made += 1
+                if haskey(marker, t)
+                    channel = marker[t]
+                elseif channel !== :none
+                    push!(said[channel], t)
+                    emit!(channel)
                 end
-                emit!()
             end
-            out = generate_captured!(model, gen, ids; session, on_tokens,
-                max_new_tokens = job.max_new, eos = model.eos,
-                prefill_offset = Tc, on_prefilled)
-            Tc > 0 && @info "prefix cache: reused $Tc tokens, prefilled $(size(ids, 1))"
-            emit!()                                    # flush a withheld tail
+            decode_s = time() - t1
+            foreach(emit!, keys(said))                # flush a withheld tail
             put!(job.out, (:done, (;
                 finish = hit_eos ? "stop" : "length",
-                completion_tokens = length(acc),
+                completion_tokens = made,
                 reused = Tc,
-                timing = out.timing)))
+                timing = (; prefill_s, tok_s = made / decode_s))))
         catch err
             if err isa InvalidStateException      # handler closed `out`: client gone
                 @info "generation aborted (client disconnected)"
@@ -128,6 +107,7 @@ function serve_worker(model, gen, tok, session, jobs)
                 catch
                 end
             end
+            cached = Int32[]                       # `states` may be half written
         finally
             close(job.out)
         end
@@ -144,11 +124,22 @@ function respond_json(http, status, obj)
     return
 end
 
+# A piece of a reply as a streamed delta: the answer's `content` or the
+# reasoning's `reasoning_content`.
+delta((channel, text)) = channel === :reasoning ? (; reasoning_content = text) : (; content = text)
+
+# The worker's account of a request, which both responses carry as `vallmo`:
+# the prompt's tokens, how many the prefix cache held, and the timings.
+account(T, done) = (; prompt_tokens = T, done.reused, done.timing.prefill_s, done.timing.tok_s)
+
 function handle_chat(http, st)
     body = JSON.parse(String(read(http)))
-    prompt = render_chat(body["messages"];
-                         enable_think = get(body, "enable_thinking", true) === true)
-    ids = Bop.encode(st.tok, prompt).ids .+ 1            # 0-based → 1-based
+    # The model's family renders the chat as its template does; the request's
+    # other fields are the template's variables (`enable_thinking` for
+    # Qwen3.5, `reasoning_effort` for Inkling 2), each family reading its own.
+    prompt = Vallmo.chat_prompt(st.config, body["messages"];
+                                (Symbol(k) => v for (k, v) in body if k != "messages")...)
+    ids = Int32.(Bop.encode(st.tok, prompt).ids .+ 1)     # 0-based → 1-based
     T = length(ids)
     room = st.ctx - T - 1
     room >= 1 || return respond_json(http, 400,
@@ -158,7 +149,7 @@ function handle_chat(http, st)
                     1, min(st.max_new, room))
 
     out = Channel{Any}(64)
-    put!(st.jobs, Job(reshape(Int32.(ids), :, 1), max_new, out))
+    put!(st.jobs, Job(ids, max_new, out))
     id = "chatcmpl-" * string(st.counter[] += 1)
     created = round(Int, time())
 
@@ -177,24 +168,23 @@ function handle_chat(http, st)
             model = st.model_id,
             choices = [(; index = 0, delta, finish_reason = finish)])
         sse(chunk((; role = "assistant", content = ""), nothing))
-        finish = "stop"
+        finish, vallmo = "stop", (;)
         for (kind, payload) in out
-            kind === :delta && sse(chunk((; content = payload), nothing))
-            kind === :done && (finish = payload.finish)
+            kind === :delta && sse(chunk(delta(payload), nothing))
+            kind === :done && ((finish, vallmo) = (payload.finish, account(T, payload)))
             kind === :error && sse((; error = (; message = payload)))
         end
-        sse(chunk((;), finish))
+        sse(merge(chunk((;), finish), (; vallmo)))
         write(http, "data: [DONE]\n\n")
     else
-        parts = String[]
+        parts = Dict(:reasoning => String[], :content => String[])
         finish, completion_tokens = "stop", 0
         vallmo = (;)
         for (kind, payload) in out
-            kind === :delta && push!(parts, payload)
+            kind === :delta && push!(parts[first(payload)], last(payload))
             kind === :done && begin
                 finish, completion_tokens = payload.finish, payload.completion_tokens
-                vallmo = (; payload.reused, prefill_s = payload.timing.prefill_s,
-                    tok_s = payload.timing.tok_s)
+                vallmo = account(T, payload)
             end
             kind === :error && return respond_json(http, 500,
                 (; error = (; message = payload)))
@@ -202,7 +192,8 @@ function handle_chat(http, st)
         respond_json(http, 200, (;
             id, object = "chat.completion", created, model = st.model_id,
             choices = [(; index = 0, finish_reason = finish,
-                message = (; role = "assistant", content = join(parts)))],
+                message = (; role = "assistant", content = join(parts[:content]),
+                    (isempty(parts[:reasoning]) ? (;) : (; reasoning_content = join(parts[:reasoning])))...))],
             usage = (; prompt_tokens = T, completion_tokens,
                 total_tokens = T + completion_tokens),
             vallmo))
@@ -228,20 +219,46 @@ function handle(http, st)
     end
 end
 
+# ── backends ─────────────────────────────────────────────────────────────────
+
+# What each `--backend` loads, and the backend made once they are loaded.
+# Their packages are imported only by `serve`, so the chat client never loads
+# a device stack.
+const BACKENDS = Dict(
+    "tempest"  => ([:Tempest, :CUDACore, :cuTile, :cuBLAS, :cuDNN],
+                   M -> Vallmo.TempestBackend(M.CUDACore.CuArray)),
+    "reactant" => ([:Reactant], M -> Vallmo.ReactantBackend()),
+    "eager"    => ([:CUDA], M -> Vallmo.Eager(M.CUDA.CuArray)),
+    "cpu"      => (Symbol[], M -> Vallmo.Eager()))
+
+function load_backend(name)
+    haskey(BACKENDS, name) || error("--backend is one of $(join(sort(collect(keys(BACKENDS))), ", ")), not $name")
+    packages, make = BACKENDS[name]
+    for p in packages
+        try
+            @eval import $p
+        catch err
+            error("--backend $name needs $p in the environment vallmo runs in ($(Base.active_project())): $(sprint(showerror, err))")
+        end
+    end
+    Base.invokelatest(make, @__MODULE__)
+end
+
 # ── main ─────────────────────────────────────────────────────────────────────
 
 function parse_args(args)
-    cfg = Dict("--model" => joinpath(pkgdir(Vallmo), "models", "Qwen3.5-4B"),
+    cfg = Dict("--model" => joinpath(homedir(), "models", "Qwen", "Qwen3.5-4B"),
                "--host" => "127.0.0.1", "--port" => "8080",
                "--ctx" => "4096", "--max-new" => "2048",
-               "--tokenizer" => "")
+               "--tokenizer" => "", "--backend" => "tempest")
     for i in 1:2:length(args)
-        haskey(cfg, args[i]) || error("unknown flag $(args[i]); knows $(keys(cfg))")
+        haskey(cfg, args[i]) || error("unknown flag $(args[i]); knows $(join(sort(collect(keys(cfg))), ", "))")
+        i + 1 <= length(args) || error("$(args[i]) needs a value")
         cfg[args[i]] = args[i+1]
     end
     return (; model_path = abspath(expanduser(cfg["--model"])), host = cfg["--host"],
         port = parse(Int, cfg["--port"]), ctx = parse(Int, cfg["--ctx"]),
-        max_new = parse(Int, cfg["--max-new"]),
+        max_new = parse(Int, cfg["--max-new"]), backend = cfg["--backend"],
         tokenizer = isempty(cfg["--tokenizer"]) ? nothing :
                     abspath(expanduser(cfg["--tokenizer"])))
 end
@@ -262,53 +279,36 @@ end
     serve(args)
 
 Run the server; `args` are the CLI flags: `--model`, `--tokenizer`,
-`--host`, `--port`, `--ctx`, `--max-new`.
+`--backend`, `--host`, `--port`, `--ctx`, `--max-new`.
 """
 function serve(args::AbstractVector{<:AbstractString})
     cfg = parse_args(args)
+    @info "loading backend…" cfg.backend
+    backend = load_backend(cfg.backend)
     @info "loading tokenizer…"
     tok = load_tokenizer(cfg.model_path, cfg.tokenizer)
     @info "loading model…" cfg.model_path cfg.ctx
-    t = @elapsed model = qwen35(cfg.model_path; Ctx = cfg.ctx, B = 1)
+    t = @elapsed model = Base.invokelatest(Vallmo.load, cfg.model_path; Ctx = cfg.ctx, backend)
     @info "model loaded" seconds = round(t; digits = 1)
 
-    gen = Generation(1, cfg.max_new)
-    session = CaptureSession()
-
-    # Warm before listening: the first generation ever pays the cuTile
-    # prefill-kernel compiles (one per shape/divisibility class), the
-    # cuBLASLt plan sieve, eager warmup decode steps, and graph capture
-    # — ~25 s that has nothing to do with any real prompt. Spend it at
-    # boot on synthetic prompts covering the shape classes (odd, /2, /4,
-    # /8, /16 — full and suffix prefill both), so the first request pays
-    # only its own prefill and replays the graph.
-    @info "warming up (kernel compiles, plan sieve, graph capture)…"
-    wids(T) = CUDACore.CuMatrix{Int32}(fill(Int32(5), T, 1))
-    t = @elapsed begin
-        for T in (17, 18, 20, 24, 32)
-            Vallmo.reset!(model)
-            generate_captured!(model, gen, wids(T); session,
-                max_new_tokens = 4, warmup = 3)
-        end
-        snap = Ref{Any}(nothing)
-        Vallmo.reset!(model)
-        generate_captured!(model, gen, wids(17); session, max_new_tokens = 4,
-            on_prefilled = () -> (snap[] = Vallmo.snapshot(model)))
-        for Ts in (19, 20, 22, 26, 31)          # suffix classes, offset 17
-            Vallmo.restore!(model, snap[])
-            generate_captured!(model, gen, wids(Ts); session,
-                max_new_tokens = 4, prefill_offset = 17)
-        end
-        Vallmo.reset!(model)
-        CUDACore.synchronize()
+    # Warm before listening: each call shape the engine makes is a program
+    # its backend prepares the first time it is called, so a prompt of one
+    # chunk of each size and a decode step prepare every one of them here,
+    # not on the first request.
+    @info "preparing the programs (prefill chunks of $(join(model.chunks, ", ")), decode)…"
+    t = @elapsed Base.invokelatest() do
+        s = Vallmo.states(model, 1)
+        next = Vallmo.prefill!(model, s, fill(Int32(5), sum(model.chunks)))
+        Vallmo.decode!((_, _) -> nothing, model, s, [next], [sum(model.chunks)]; max_new = 2, eos = Int32(0))
+        Vallmo.synchronize(model.backend, s)
     end
-    @info "warm" seconds = round(t; digits = 1)
+    @info "programs ready" seconds = round(t; digits = 1)
 
     jobs = Channel{Job}(16)
-    st = (; tok, jobs, cfg.ctx, cfg.max_new, counter = Ref(0),
+    st = (; tok, jobs, model.config, cfg.ctx, cfg.max_new, counter = Ref(0),
         model_id = replace(basename(cfg.model_path), r"\.gguf$" => ""),
         created = round(Int, time()))
-    errormonitor(@async serve_worker(model, gen, tok, session, jobs))
+    errormonitor(@async Base.invokelatest(serve_worker, model, tok, jobs))
 
     @info "serving" cfg.host cfg.port
     # Ctrl+C: threaded SIGINT delivery is unsafe in 1.12 — the

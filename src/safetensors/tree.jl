@@ -25,6 +25,8 @@ Base.getproperty(t::Tree, name::Symbol) = getfield(t, :fields)[name]
 Base.propertynames(t::Tree) = keys(getfield(t, :fields))
 Base.pairs(t::Tree) = pairs(getfield(t, :fields))
 Base.:(==)(a::Tree, b::Tree) = getfield(a, :fields) == getfield(b, :fields)
+# A tree with more set beside what it holds, or in place of it.
+Base.merge(t::Tree, more::NamedTuple) = Tree(merge(getfield(t, :fields), more))
 
 tree(d::AbstractDict{String}) = _tree([split(k, '.') => v for (k, v) in d])
 
@@ -44,6 +46,12 @@ function _tree(entries)
     end
     return Tree((; (Symbol(k) => _tree(groups[k]) for k in sort!(collect(keys(groups))))...))
 end
+
+# The tree with `f` applied to each leaf, as in moving every array to a
+# device: `mapleaves(CuArray, t)`.
+mapleaves(f, t::Tree) = Tree(map(x -> mapleaves(f, x), getfield(t, :fields)))
+mapleaves(f, v::Vector{<:Union{Tree, AbstractArray}}) = [mapleaves(f, x) for x in v]
+mapleaves(f, x) = f(x)
 
 # ── printing ─────────────────────────────────────────────────────────────────
 

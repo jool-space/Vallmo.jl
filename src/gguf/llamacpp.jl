@@ -48,6 +48,7 @@ function llamacpp_qwen35(g::GGUF)
                    for i in 1:nb]
     tied = !haskey(g, "output.weight")
     cj = Dict{String,Any}(
+        "model_type" => "qwen3_5",
         "tie_word_embeddings" => tied,
         "text_config" => Dict{String,Any}(
             "hidden_size" => Int(md["qwen35.embedding_length"]),
@@ -110,3 +111,5 @@ function llamacpp_qwen35(g::GGUF)
     end
     return cj, AdaptedTensors(g, d)
 end
+
+register_gguf!("qwen35", llamacpp_qwen35)
