@@ -8,13 +8,15 @@
 #                  reactant  ReactantBackend(): Reactant loaded
 #                  eager     Eager(CuArray): CUDA.jl loaded, whose OMEinsum
 #                            extension Einops' products need on the GPU
-#   CHECKPOINT     a Qwen3.5 checkpoint directory or .gguf
+#   CHECKPOINT     a Qwen3.5 or Inkling-2 checkpoint directory or .gguf
 #   --ctx N        the caches' positions (512)
 #   --steps N      decode steps timed after a warm-up step (62)
+#   --chunks LIST  prefill chunk sizes, comma-separated (model's prefill_chunks)
+#   --batches LIST decode batch sizes, comma-separated (1,4,16)
 #   --reference D  a directory holding prompts.jls (name => 1-based ids) and
 #                  vallmo.jls (name => (; stepped)), the recorded tokens of
 #                  the prompts, to hold B = 1 to; without it the prompts are
-#                  drawn at random, of 7, 59 and 367 tokens
+#                  drawn at random
 #   --tsv FILE     where rows are appended (bench/decode.tsv)
 #
 # ENV is an environment with Vallmo and the backend's packages. Reported, and
@@ -37,6 +39,9 @@ const NAME, CKPT = popfirst!(args), popfirst!(args)
 option(key, default) = (i = findfirst(==(key), args); i === nothing ? default : args[i+1])
 const CTX = parse(Int, option("--ctx", "512"))
 const STEPS = parse(Int, option("--steps", "62"))
+const CHUNKS_ARG = option("--chunks", nothing)
+const CHUNKS_OPT = CHUNKS_ARG === nothing ? nothing : Tuple(parse.(Int, split(CHUNKS_ARG, ',')))
+const BATCHES = parse.(Int, split(option("--batches", "1,4,16"), ','))
 const REFERENCE = option("--reference", nothing)
 const TSV = option("--tsv", joinpath(@__DIR__, "decode.tsv"))
 const NEW = 64
@@ -73,23 +78,28 @@ function record(what, shape, value, unit)
 end
 say("backend ", NAME, " ", ROW.version, "; Vallmo ", ROW.vallmo, "; ", ROW.device, "; Ctx ", CTX)
 
-t = @elapsed m = Vallmo.load(CKPT; Ctx = CTX, backend = backend())
+t = @elapsed m = Vallmo.load(CKPT; Ctx = CTX, backend = backend(), chunks = CHUNKS_OPT)
 say(@sprintf("load: %.1f s; device memory held %d MiB", t, held()))
 
+const CHUNK_SIZES = sort(collect(m.chunks))
+const SHAPES = vcat([(T, 1) for T in CHUNK_SIZES], [(1, B) for B in BATCHES if B != 1])
+const PREFILL_CHUNKS = filter(>(1), CHUNK_SIZES)
+
+vocab = size(Vallmo.embedding(m.weights, m.config), 2)
 prompts = if REFERENCE === nothing
     rng = MersenneTwister(0)
-    ["random-$n" => Int32.(rand(rng, 1:size(m.weights.embed_tokens.weight, 2), n)) for n in (7, 59, 367)]
+    ["random-$n" => Int32.(rand(rng, 1:vocab, n)) for n in (7, 59, min(367, CTX - 1))]
 else
     deserialize(joinpath(REFERENCE, "prompts.jls"))
 end
 ids(n) = Vallmo.on_device(m, n)
 
 # ── each program's first call ───────────────────────────────────────────────
-for (i, (T, B)) in enumerate(((1, 1), (16, 1), (64, 1), (1, 4), (1, 16)))
+for (i, (T, B)) in enumerate(SHAPES)
     s = Vallmo.states(m, B)
-    t = @elapsed Array(Vallmo.forward!(m, s, ids(ones(Int32, T, B)), ids(repeat(Int32.(1:T), 1, B))))
-    say(@sprintf("program (%d, %d): first call %.1f s%s", T, B, t, i == 1 ? ", the first in the process" : ""))
-    record(i == 1 ? "first call, first in process" : "first call", "($T, $B)", round(t; digits = 2), "s")
+    local t_first = @elapsed Array(Vallmo.forward!(m, s, ids(ones(Int32, T, B)), ids(repeat(Int32.(1:T), 1, B))))
+    say(@sprintf("program (%d, %d): first call %.1f s%s", T, B, t_first, i == 1 ? ", the first in the process" : ""))
+    record(i == 1 ? "first call, first in process" : "first call", "($T, $B)", round(t_first; digits = 2), "s")
 end
 record("device memory with programs", "", held(), "MiB")
 
@@ -105,18 +115,34 @@ if REFERENCE !== nothing
     end
 end
 
-# ── a chunk of 64 ───────────────────────────────────────────────────────────
+# ── prefill chunks ──────────────────────────────────────────────────────────
 long = last(last(prompts))
-s = Vallmo.states(m, 1)
-chunk = map(0:min(4, length(long) ÷ 64 - 1)) do j
-    tokens, positions = ids(reshape(long[64j+1:64j+64], 64, 1)), ids(reshape(Int32.(64j+1:64j+64), 64, 1))
-    1e3 * @elapsed Array(Vallmo.forward!(m, s, tokens, positions))
+for C in PREFILL_CHUNKS
+    C <= CTX || continue
+    src = length(long) >= C ? long : Int32.(rand(MersenneTwister(1), 1:vocab, C))
+    s = Vallmo.states(m, 1)
+    n_fills = min(5, length(src) ÷ C)
+    chunk = if n_fills == 1
+        tokens = ids(reshape(src[1:C], C, 1))
+        positions = ids(reshape(Int32.(1:C), C, 1))
+        map(1:3) do _
+            1e3 * @elapsed Array(Vallmo.forward!(m, s, tokens, positions))
+        end
+    else
+        map(0:n_fills-1) do j
+            tokens = ids(reshape(src[C*j+1:C*j+C], C, 1))
+            positions = ids(reshape(Int32.(C*j+1:C*j+C), C, 1))
+            1e3 * @elapsed Array(Vallmo.forward!(m, s, tokens, positions))
+        end
+    end
+    steady = n_fills == 1 ? median(chunk) : median(chunk[2:end])
+    label = n_fills == 1 ? "fill 0 (×3)" : "fills 0, $C, …"
+    say(@sprintf("chunk of %d at %s: %s ms (%.1f tok/s)", C, label, join(round.(chunk; digits = 1), ", "), 1e3 * C / steady))
+    foreach(((j, tc),) -> record("chunk of $C", n_fills == 1 ? "fill 0 #$j" : "fill $(C*(j-1))", round(tc; digits = 2), "ms"), enumerate(chunk))
 end
-say("chunk of 64 at fills 0, 64, …: ", join(round.(chunk; digits = 1), ", "), " ms")
-foreach(((j, t),) -> record("chunk of 64", "fill $(64(j-1))", round(t; digits = 2), "ms"), enumerate(chunk))
 
 # ── decode ──────────────────────────────────────────────────────────────────
-for B in (1, 4, 16)
+for B in BATCHES
     ps = [last(prompts[mod1(b, 3)]) for b in 1:B]
     batch, next = Vallmo.prefill(m, ps)
     fed = length.(ps)
