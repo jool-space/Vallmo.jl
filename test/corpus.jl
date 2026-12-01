@@ -8,6 +8,7 @@ using BFloat16s: BFloat16
 using Vallmo
 using Vallmo: Float8_E4M3FN
 
+include("models/llama.jl")
 include("models/qwen35.jl")
 include("models/inkling2.jl")
 
@@ -25,6 +26,12 @@ end
 
 function build_corpus()
     cases = CorpusCase[]
+
+    lcj, lst = tiny_llama_checkpoint()
+    lcfg = Vallmo.config(lcj; Ctx = 24)
+    lvocab = size(lst["model.embed_tokens.weight"], 2)
+    lprompts = [Int32.(rand(MersenneTwister(b + 20), 1:lvocab, n)) for (b, n) in enumerate((7, 2, 5))]
+    push!(cases, CorpusCase("Llama", lcj, lst, lcfg, lvocab, 6, 4, (6, 2, 4), lprompts))
 
     qcj, qst = tiny_qwen35_checkpoint()
     qcfg = Vallmo.config(qcj; Ctx = 24)
@@ -173,8 +180,33 @@ end
 end
 
 @testset "family registry and family-specific checks" begin
-    q = CORPUS[1]
-    i = CORPUS[2]
+    l = CORPUS[1]
+    q = CORPUS[2]
+    i = CORPUS[3]
+
+    @testset "Llama untied head, RoPE variants, eos vector, and chat template" begin
+        untied = merge(l.cj, Dict("tie_word_embeddings" => false, "eos_token_id" => [128001, 128009]))
+        emb = l.st["model.embed_tokens.weight"]
+        tensors = merge(l.st, Dict("lm_head.weight" => emb[:, end:-1:1]))
+        cfgu = Vallmo.config(untied; Ctx = 16)
+        @test cfgu.eos == Int32(128002)
+        w = typed_weights(l, Float64)
+        wu = Vallmo.model_weights(Dict(k => Float64.(x) for (k, x) in tensors), cfgu)
+        tokens = Int32.(rand(MersenneTwister(1), 1:l.vocab, 6, 3))
+        positions = repeat(Int32.(1:6), 1, 3)
+        tied = Vallmo.forward!(w, l.cfg, Vallmo.states(l.cfg, 3, zeros(Float64, 0)), tokens, positions)
+        @test Vallmo.forward!(wu, cfgu, Vallmo.states(cfgu, 3, zeros(Float64, 0)), tokens, positions) == Int32(l.vocab + 1) .- tied
+
+        # Unscaled RoPE (Llama 2 / 3.0) runs cleanly too.
+        plain_cj = delete!(copy(l.cj), "rope_scaling")
+        plain_cfg = Vallmo.config(plain_cj; Ctx = 16)
+        @test plain_cfg.rope_factor == 1.0
+        @test length(Vallmo.forward!(w, plain_cfg, Vallmo.states(plain_cfg, 3, zeros(Float64, 0)), tokens, positions)) == 3
+
+        msgs = [Dict("role" => "user", "content" => "Hi")]
+        @test Vallmo.chat_prompt(l.cfg, msgs) ==
+              "<|begin_of_text|><|start_header_id|>user<|end_header_id|>\n\nHi<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n"
+    end
 
     @testset "architectures guard and flat text_config" begin
         bad = merge(q.cj, Dict("architectures" => ["DFlashDraftModel"]))

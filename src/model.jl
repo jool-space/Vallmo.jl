@@ -132,5 +132,6 @@ function gather_rows(x, idx)
 end
 
 # ── registered model families ────────────────────────────────────────────────
+include("models/llama.jl")
 include("models/qwen35.jl")
 include("models/inkling2.jl")

@@ -13,8 +13,7 @@ using Tempest
     @test sort(collect(keys(compiled.programs))) == [(1, 1), (1, 2), (4, 1)]
 end
 
-@testset "Tempest loss gradient: $(CORPUS[1].name)" begin
-    c = CORPUS[1]
+@testset "Tempest loss gradient: $(c.name)" for c in CORPUS[1:2]
     cfg = c.cfg
     w = typed_weights(c, Float64)
     tokens = Int32.(rand(MersenneTwister(1), 1:c.vocab, 6, 3))
