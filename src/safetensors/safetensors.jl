@@ -28,6 +28,35 @@ const DTYPES = Dict(
     "F8_E4M3" => Float8_E4M3FN, "F8_E5M2" => Float8_E5M2,
 )
 
+# Root each mmap-aliasing tensor's backing mapping for as long as its
+# underlying Memory (and thus any reshape/view/reinterpret of it) is alive.
+# `MMAP_ROOTS` holds strong references to the mmap buffers keyed by a monotonic
+# id, and a finalizer on `a.ref.mem` deletes the id once all derived arrays are
+# collected. `SpinLock` disables finalizers while held and polls GC safepoints
+# without task-switching, so concurrent allocation and finalization cannot race
+# or deadlock.
+const MMAP_ROOTS = Dict{UInt, Vector{UInt8}}()
+const MMAP_LOCK = Threads.SpinLock()
+const MMAP_ID = Threads.Atomic{UInt}(0)
+
+struct ReleaseMmap
+    id::UInt
+end
+(r::ReleaseMmap)(@nospecialize(_)) = (@lock MMAP_LOCK delete!(MMAP_ROOTS, r.id); nothing)
+
+function mmap_view(::Type{T}, bytes::Vector{UInt8}, offset::Int, dims::Tuple, name::AbstractString) where {T}
+    prod(dims) == 0 && return Array{T}(undef, dims)
+    GC.@preserve bytes begin
+        ptr = Ptr{T}(pointer(bytes) + offset)
+        UInt(ptr) % sizeof(T) == 0 || error("tensor $name is misaligned for $T")
+        a = unsafe_wrap(Array, ptr, dims; own = false)
+        id = Threads.atomic_add!(MMAP_ID, UInt(1))
+        @lock MMAP_LOCK MMAP_ROOTS[id] = bytes
+        finalizer(ReleaseMmap(id), a.ref.mem)
+        return a
+    end
+end
+
 """
     SafeTensors(path)
     SafeTensors(paths::AbstractVector)
@@ -35,8 +64,8 @@ const DTYPES = Dict(
 Open one safetensors file — or several shards, merged — and expose every
 tensor as an `Array` aliasing the files' mmap'd pages: zero copy, contiguous,
 dimensions reversed from the header's row-major labels. The pages are
-read-only — copy before mutating. The struct roots the mappings; keep it
-alive as long as any tensor from it is in use.
+read-only — copy before mutating. Each tensor roots its shard's mapping while
+it (or any view/reshape of it) stays alive.
 """
 struct SafeTensors <: AbstractDict{String,Array}
     roots::Vector{Vector{UInt8}}
@@ -70,9 +99,7 @@ function SafeTensors(paths::AbstractVector{<:AbstractString})
             start, stop = Int.(entry["data_offsets"])
             stop - start == prod(dims) * sizeof(T) ||
                 error("tensor $name: data_offsets disagree with dtype × shape")
-            ptr = Ptr{T}(pointer(bytes) + datastart + start)
-            UInt(ptr) % sizeof(T) == 0 || error("tensor $name is misaligned for $T")
-            tensors[name] = unsafe_wrap(Array, ptr, dims; own=false)
+            tensors[name] = mmap_view(T, bytes, datastart + start, dims, name)
         end
     end
     return SafeTensors(roots, tensors, metadata)

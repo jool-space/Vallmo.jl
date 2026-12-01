@@ -62,9 +62,9 @@ Open a GGUF file: `metadata` holds the key-values (config, tokenizer), and
 the object is an `AbstractDict{String,Array}` of the tensors, each a plain
 `Array` aliasing the file's mmap'd pages — zero copy, contiguous, dims as
 stored (ggml's fastest-first order is column-major already). The pages are
-read-only — copy before mutating. The struct roots the mapping; keep it
-alive as long as any tensor from it is in use. `tree(GGUF(path))` gives the
-same weight tree `safetensors` checkpoints get.
+read-only — copy before mutating. Each tensor roots the mapping while it (or
+any view/reshape of it) stays alive. `tree(GGUF(path))` gives the same weight
+tree `safetensors` checkpoints get.
 """
 struct GGUF <: AbstractDict{String,Array}
     root::Vector{UInt8}
@@ -113,9 +113,7 @@ function GGUF(path::AbstractString)
             "unknown ggml dtype $tid"))
         datastart + off + prod(dims) * sizeof(T) <= length(bytes) ||
             error("tensor $name: data runs past the end of the file")
-        ptr = Ptr{T}(pointer(bytes) + datastart + off)
-        UInt(ptr) % sizeof(T) == 0 || error("tensor $name is misaligned for $T")
-        tensors[name] = unsafe_wrap(Array, ptr, dims; own=false)
+        tensors[name] = mmap_view(T, bytes, datastart + off, dims, name)
     end
     return GGUF(bytes, metadata, tensors)
 end

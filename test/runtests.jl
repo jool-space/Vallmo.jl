@@ -140,6 +140,11 @@ end
         w = tree(g)
         @test w.blk[1].w === W
 
+        # Detached tensors and reshapes keep the mmap alive across GC.
+        detached = reshape(GGUF(path)["blk.0.w"], :)
+        GC.gc(true); GC.gc(true)
+        @test detached == Float32.(0:5)
+
         # Quantized tensors refuse loudly; truncated data fails the bounds check.
         qpath = joinpath(mktempdir(), "quant.gguf")
         write_gguf(qpath; kvs = [],
@@ -178,8 +183,20 @@ end
 
         @test length(checkpoint_shards(dir)) == 2            # via the index
         w = safetensors(dir)
+        # SafeTensors container was dropped; tensors and reshapes must survive GC.
+        GC.gc(true); GC.gc(true)
         @test size(w.model.a.weight) == (3, 2)               # reversed, cross-shard
         @test w.model.layers[2].w == Float32.(5:8)
+        reshaped = reshape(safetensors(dir).model.a.weight, 6)
+        GC.gc(true); GC.gc(true)
+        @test reshaped == Float32.(1:6)
+
+        # Once detached arrays become unreachable, their root entries are released.
+        GC.gc(true); GC.gc(true)
+        before = @lock Vallmo.MMAP_LOCK length(Vallmo.MMAP_ROOTS)
+        @test ((d) -> safetensors(d).model.layers[1].w == Float32.(1:4))(dir)
+        GC.gc(true); GC.gc(true); GC.gc(true)
+        @test (@lock Vallmo.MMAP_LOCK length(Vallmo.MMAP_ROOTS)) <= before
 
         # a tensor in two shards fails loudly
         @test_throws ErrorException SafeTensors(
