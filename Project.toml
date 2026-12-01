@@ -19,8 +19,8 @@ Reactant = "3c362404-f566-11ee-1572-e11a4b42c853"
 Tempest = "aba8ef0c-1387-4c24-84ad-a51c8dc32f50"
 
 [extensions]
-VallmoReactantExt = "Reactant"
-VallmoTempestExt = "Tempest"
+ReactantExt = "Reactant"
+TempestExt = "Tempest"
 
 [compat]
 BFloat16s = "0.6.1"

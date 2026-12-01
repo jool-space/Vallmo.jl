@@ -1,6 +1,6 @@
 # Vallmo's Reactant backend: the weights as Reactant's arrays, `forward!`
 # compiled by `@compile` for each call shape.
-module VallmoReactantExt
+module ReactantExt
 
 using Vallmo: Vallmo, ReactantBackend
 using Reactant: Reactant, @compile

@@ -1,5 +1,5 @@
 # Vallmo's Tempest backend: `forward!` compiled by Tempest for each call shape.
-module VallmoTempestExt
+module TempestExt
 
 using Vallmo: Vallmo, TempestBackend
 using Tempest: compile
