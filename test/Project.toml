@@ -9,4 +9,4 @@ Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
 Vallmo = "d7e4f3a4-021c-470a-a969-608a99edde6c"
 
 [sources]
-Tempest = {path = "../../Tempest"}
+Tempest = {url = "https://github.com/jool-space/Tempest.jl", rev = "main"}

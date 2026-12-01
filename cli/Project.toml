@@ -20,7 +20,7 @@ cuTile = "0dea8319-8c4a-4662-a73d-20234d115b9a"
 [sources]
 LMDB = {rev = "concurrent-transactions", url = "https://github.com/AntonOresten/LMDB.jl"}
 Poppy = {path = "../chat"}
-Tempest = {path = "../../Tempest"}
+Tempest = {url = "https://github.com/jool-space/Tempest.jl", rev = "main"}
 Vallmo = {path = ".."}
 cuTile = {rev = "main", url = "https://github.com/JuliaGPU/cuTile.jl"}
 
