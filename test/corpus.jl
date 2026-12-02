@@ -230,7 +230,13 @@ end
 
         msgs = [Dict("role" => "user", "content" => "Hi")]
         @test endswith(Vallmo.chat_prompt(q.cfg, msgs), "<|im_start|>assistant\n")
-        @test endswith(Vallmo.chat_prompt(q.cfg, msgs; enable_thinking = false), "<think>\n\n</think>\n\n")
+        p_nothink = Vallmo.chat_prompt(q.cfg, msgs; enable_thinking = false)
+        @test endswith(p_nothink, "<think>\n\n</think>\n\n")
+        @test Vallmo.chat_prompt(q.cfg, msgs; reasoning_effort = "none") == p_nothink
+        @test Vallmo.chat_prompt(q.cfg, msgs; reasoning_effort = 0) == p_nothink
+        @test endswith(Vallmo.chat_prompt(q.cfg, msgs; reasoning_effort = "low"), "<|im_start|>assistant\n")
+        turn2 = [msgs; Dict("role" => "assistant", "content" => "Hello!"); Dict("role" => "user", "content" => "Bye")]
+        @test startswith(Vallmo.chat_prompt(q.cfg, turn2; enable_thinking = false), Vallmo.prompt_cache_prefix(q.cfg, p_nothink))
         @test Vallmo.reply_channels(q.cfg).start === :content
     end
 
@@ -238,10 +244,17 @@ end
         @test length(Vallmo.states(i.cfg, 1, zeros(Float64, 0))) == length(Vallmo.Inkling2.applications(i.cfg)) == 2 + 2 * 2 + 2
 
         ask = [Dict("role" => "user", "content" => "What is the capital of France? Answer in one sentence.")]
-        @test Vallmo.chat_prompt(i.cfg, ask) == "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|>" *
+        p_default = Vallmo.chat_prompt(i.cfg, ask)
+        @test p_default == "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|>" *
             "<|message_user|><|content_text|>What is the capital of France? Answer in one sentence.<|end_message|>"
+        @test Vallmo.prompt_cache_prefix(i.cfg, p_default) == p_default
         @test startswith(Vallmo.chat_prompt(i.cfg, ask; reasoning_effort = "none", stream = true),
                          "<|message_system|><|content_text|>Thinking effort level: 0<|end_message|><|message_user|>")
+        @test startswith(Vallmo.chat_prompt(i.cfg, ask; enable_thinking = false),
+                         "<|message_system|><|content_text|>Thinking effort level: 0<|end_message|><|message_user|>")
+        @test Vallmo.chat_prompt(i.cfg, ask; enable_thinking = true) == p_default
+        @test startswith(Vallmo.chat_prompt(i.cfg, ask; enable_thinking = false, reasoning_effort = "low"),
+                         "<|message_system|><|content_text|>Thinking effort level: 0.2<|end_message|><|message_user|>")
         turn = [ask; Dict("role" => "assistant", "content" => "Paris.", "reasoning_content" => "Easy.")]
         @test endswith(Vallmo.chat_prompt(i.cfg, turn), "<|message_model|><|content_thinking|>Easy.<|end_message|>" *
             "<|message_model|><|content_text|>Paris.<|end_message|><|content_model_end_sampling|>")

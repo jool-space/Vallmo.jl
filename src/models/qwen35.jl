@@ -20,7 +20,7 @@ module Qwen35
 using Einops
 using Statistics: mean
 import ..wide, ..residual, ..silu, ..sigmoid, ..softplus, ..linear, ..rms, ..unit, ..tree, ..content_text, ..zeroed
-import ..trunk!, ..head, ..with_ctx, ..states, ..model_weights, ..embedding, ..chat_prompt, ..reply_channels, ..register_family!
+import ..trunk!, ..head, ..with_ctx, ..states, ..model_weights, ..embedding, ..chat_prompt, ..prompt_cache_prefix, ..reply_channels, ..register_family!
 
 # What the model reads of a checkpoint's config, under the names its code
 # uses. `Ctx` is not the checkpoint's: it is how many positions the caches
@@ -240,11 +240,23 @@ head(w, cfg::Config, x) = @einsum(unembedding(w, cfg), wide(rmsnorm(x, w.norm.we
 
 # ── chat ─────────────────────────────────────────────────────────────────────
 
+const EMPTY_THINK = "<think>\n\n</think>\n\n"
+
 # Qwen3.5: `<|im_start|>role\n…<|im_end|>\n` and the assistant's header to
 # go on from. History never carries thought: the template strips assistant
-# think blocks. `enable_thinking = false` prefills an empty think block, so
-# the model sees thinking as over and answers directly.
-function chat_prompt(::Config, messages; enable_thinking = true, _...)
+# think blocks. `enable_thinking = false` (or `reasoning_effort = "none"` / `0`)
+# prefills an empty think block, so the model sees thinking as over and answers
+# directly.
+function chat_prompt(::Config, messages; enable_thinking = nothing, reasoning_effort = nothing, _...)
+    thinking = if enable_thinking !== nothing
+        enable_thinking === true
+    elseif reasoning_effort === nothing
+        true
+    elseif reasoning_effort isa AbstractString
+        strip(reasoning_effort) != "none"
+    else
+        Float64(reasoning_effort) > 0
+    end
     io = IOBuffer()
     for m in messages
         text = content_text(m["content"])
@@ -252,9 +264,11 @@ function chat_prompt(::Config, messages; enable_thinking = true, _...)
         print(io, "<|im_start|>", m["role"], "\n", text, "<|im_end|>\n")
     end
     print(io, "<|im_start|>assistant\n")
-    enable_thinking === true || print(io, "<think>\n\n</think>\n\n")
+    thinking || print(io, EMPTY_THINK)
     String(take!(io))
 end
+
+prompt_cache_prefix(::Config, prompt::AbstractString) = chopsuffix(prompt, EMPTY_THINK)
 
 reply_channels(::Config) = (start = :content, markers = ("<think>" => :reasoning, "</think>" => :content))
 

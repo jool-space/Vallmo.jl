@@ -14,5 +14,10 @@ content_text(parts::AbstractVector) = join(p["text"] for p in parts if get(p, "t
 
 function chat_prompt end
 
+# Prefix of `chat_prompt(config, messages; options...)` that remains a prefix
+# of the next turn's prompt — everything before any ephemeral prefill suffix
+# (such as Qwen3.5's empty `<think>\n\n</think>\n\n` when thinking is off).
+prompt_cache_prefix(config, prompt::AbstractString) = prompt
+
 # Default reply channels: plain answer text, no reasoning markers.
 reply_channels(config) = (start = :content, markers = ())
