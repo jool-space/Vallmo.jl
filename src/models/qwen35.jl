@@ -148,12 +148,16 @@ function attention!(state, w, cfg, x, positions)
     # The scores read the queries in the cache's type, as the rule has a
     # product's operands. The output's product reads the softmax as it is: p
     # rounded would be another model, its division no longer the product's.
+    # Compare directly against the `positions` input so compilers recognize the
+    # runtime KV bound for early-exit sweeps; zero padded queries (`positions == 0`,
+    # inference-only — `loss` always passes `positions >= 1`) after `V * p`.
     scores = @einsum(K, eltype(K).(q), "d h c b, d (g h) t b -> c g h t b") ./ sqrt(Float32(Dh))
-    seen = axes(K, 3) .<= @rearrange(max.(positions, one(eltype(positions))), "t b -> 1 1 1 t b")
+    seen = axes(K, 3) .<= @rearrange(positions, "t b -> 1 1 1 t b")
     scores = ifelse.(seen, scores, typemin(eltype(scores)))
     p = exp.(scores .- @reduce(maximum, scores, "c g h t b -> 1 g h t b"))
     p = p ./ @reduce(sum, p, "c g h t b -> 1 g h t b")
-    o = @einsum(V, p, "d h c b, c g h t b -> d (g h) t b") .* sigmoid.(gate)
+    o = @einsum(V, p, "d h c b, c g h t b -> d (g h) t b")
+    o = ifelse.(@rearrange(positions .> 0, "t b -> 1 1 t b"), o, zero(eltype(o))) .* sigmoid.(gate)
     linear(w.o_proj.weight, @rearrange(o, "d h t b -> (d h) t b"))
 end
 
