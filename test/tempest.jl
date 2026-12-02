@@ -13,6 +13,11 @@ using Tempest
     @test sort(collect(keys(compiled.programs))) == [(1, 1), (1, 2), (4, 1)]
 end
 
+@testset "Tempest topk(x, 8) recurrence" begin
+    x = randn(MersenneTwister(0), Float32, 32, 8, 1)
+    @test compile(x -> Vallmo.topk(x, 8), x)(x) == Vallmo.topk(x, 8)
+end
+
 @testset "Tempest loss gradient: $(c.name)" for c in CORPUS[1:2]
     cfg = c.cfg
     w = typed_weights(c, Float64)

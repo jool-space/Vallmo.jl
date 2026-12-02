@@ -113,13 +113,16 @@ function argmax_rows(x)
 end
 
 # Positions of the n largest elements along the first axis, (n, ...).
+# Keep the final mask unconditional so every iteration has identical shape for
+# loop-rolling compilers (skipping it on k == n splits a rolled recurrence into
+# mismatched Carried states in Tempest).
 function topk(x, n)
     picked = Any[]
     for k in 1:n
         _, at = findmax(x; dims = 1)
         i = row_index(at, size(x, 1))
         push!(picked, i)
-        k < n && (x = ifelse.(axes(x, 1) .== i, typemin(eltype(x)), x))
+        x = ifelse.(axes(x, 1) .== i, typemin(eltype(x)), x)
     end
     vcat(picked...)
 end
