@@ -4,6 +4,7 @@
 
 using Test
 using Random
+using Einops
 using BFloat16s: BFloat16
 using Vallmo
 using Vallmo: Float8_E4M3FN
@@ -278,6 +279,109 @@ end
         @test Vallmo.dense(Vallmo.stored(node, :w, BFloat16)) == Vallmo.dense(qblk)
         @test Vallmo.dense(Vallmo.stored(node, :v, BFloat16)) == Vallmo.dense(mblk)
         @test Vallmo.stored(node, :u, BFloat16) == [1.0]
+    end
+
+    @testset "Inkling-2 linear + online-softmax attention matches ring reference" begin
+        # Exact reference copy of the pre-V2 ring + `top = max(maximum, sink)` spelling.
+        function attention_ring_ref!(state, w, cfg, xq, xk, xv, positions, sliding)
+            Ink = Vallmo.Inkling2
+            H, Hkv, Dh = sliding ? cfg.swa : cfg.full
+            T = eltype(xq)
+            q = @rearrange(Vallmo.linear(w.wq_du.weight, xq), "(d h) t b -> d h t b"; d = Dh)
+            q = T.(Ink.clip(q .* Vallmo.wide(w.q_l2_clip.scale), cfg.qk_clip))
+            r = @rearrange(Vallmo.linear(w.wr_du.weight, xq), "(e h) t b -> e h t b"; e = cfg.d_rel)
+            r = T.(Ink.clip(r .* Vallmo.wide(w.rel_l2_clip.scale), cfg.rel_clip))
+            if !sliding
+                τ = @rearrange(Ink.logscale(positions, cfg, eltype(Vallmo.wide(q))), "t b -> 1 1 t b")
+                q, r = T.(q .* τ), T.(r .* τ)
+            end
+            k = Vallmo.linear(w.wk_dv.weight, xk)
+            v = Vallmo.linear(w.wv_dv.weight, xv)
+            n_valid = Vallmo.valid_counts(positions)
+            k = sliding ? Ink.convolve!(state.kconv, w.k_sconv.weight, k, n_valid) :
+                Ink.convolve!(state.kconv, w.k_sconv.static_w, w.k_sconv.weight_proj, k, xk, Dh, n_valid)
+            v = sliding ? Ink.convolve!(state.vconv, w.v_sconv.weight, v, n_valid) :
+                Ink.convolve!(state.vconv, w.v_sconv.static_w, w.v_sconv.weight_proj, v, xv, Dh, n_valid)
+            k = T.(Ink.clip(@rearrange(k, "(d h) t b -> d h t b"; d = Dh), cfg.qk_clip))
+            v = T.(Vallmo.rms(@rearrange(v, "(d h) t b -> d h t b"; d = Dh), cfg.eps))
+
+            (; K, V) = state
+            keys, values = cat(K, k; dims = 3), cat(V, v; dims = 3)
+            distance = vcat(Ink.back(K, positions), @rearrange(positions, "t b -> 1 t b") .- @rearrange(positions, "s b -> s 1 b"))
+            Ink.write!(K, k, positions)
+            Ink.write!(V, v, positions)
+
+            extent = size(w.rel_logits_proj.proj, 1)
+            profiles = w.rel_logits_proj.proj[clamp.(distance, 0, extent - 1) .+ 1, :]
+            bias = @einsum(profiles, @rearrange(r, "e (g h) t b -> e g h t b"; h = Hkv), "c t b e, e g h t b -> c g h t b")
+            bias = ifelse.(@rearrange(distance .< extent, "c t b -> c 1 1 t b"), Vallmo.wide(bias), 0.0f0)
+
+            scores = @einsum(keys, T.(q), "d h c b, d (g h) t b -> c g h t b") ./ sqrt(Float32(Dh)) .+ bias
+            seen = 0 .<= distance .< min.(sliding ? cfg.window : typemax(Int), @rearrange(positions, "t b -> 1 t b"))
+            scores = ifelse.(@rearrange(seen, "c t b -> c 1 1 t b"), scores, typemin(eltype(scores)))
+            sink = @rearrange(Vallmo.wide(Vallmo.linear(w.attn_sink_proj.weight, xq)), "(g h) t b -> 1 g h t b"; h = Hkv)
+            top = max.(@reduce(maximum, scores, "c g h t b -> 1 g h t b"), sink)
+            p = exp.(scores .- top)
+            p = p ./ (@reduce(sum, p, "c g h t b -> 1 g h t b") .+ exp.(sink .- top))
+            o = @einsum(values, p, "d h c b, c g h t b -> d (g h) t b")
+
+            gate = Vallmo.sigmoid.(Vallmo.linear(w.gate_attn.weight, xq))
+            Vallmo.linear(w.wo_ud.weight, T.(@rearrange(o, "d h t b -> (d h) t b") .* gate))
+        end
+
+        w = typed_weights(i, Float64)
+        rng = MersenneTwister(11)
+        for sliding in (false, true)
+            l = findfirst(==(sliding), i.cfg.sliding)
+            app = findfirst(==(l), Vallmo.Inkling2.applications(i.cfg))
+            lw = w.layers[l].attn
+            s_new = deepcopy(Vallmo.states(i.cfg, 2, zeros(Float64, 0))[app])
+            s_ref = deepcopy(s_new)
+            # Multi-step with unequal batch lengths, padding (`positions == 0`), and decode.
+            steps = [
+                Int32[1 1; 2 2; 3 3; 0 4; 0 0],
+                Int32[4 5; 5 6; 6 7; 7 0],
+                Int32[8 8],
+                Int32[9 0],
+            ]
+            for pos in steps
+                Tlen = size(pos, 1)
+                xq = 0.2 .* randn(rng, Float64, i.cfg.D, Tlen, 2)
+                xk = 0.2 .* randn(rng, Float64, i.cfg.D, Tlen, 2)
+                xv = 0.2 .* randn(rng, Float64, i.cfg.D, Tlen, 2)
+                y_new = Vallmo.Inkling2.attention!(s_new, lw, i.cfg, xq, xk, xv, pos, sliding)
+                y_ref = attention_ring_ref!(s_ref, lw, i.cfg, xq, xk, xv, pos, sliding)
+                @test all(isfinite, y_new)
+                @test isapprox(y_new, y_ref; rtol = 1e-11, atol = 1e-12)
+                @test agree_states(s_new, s_ref; rtol = 1e-12)
+            end
+        end
+
+        # Verify positions crossing the real `log_scaling_n_floor = 8192` where `logscale` departs from 1.
+        cfg_long = Vallmo.Inkling2.Config{length(i.cfg.sliding)}(;
+            (k => k === :Ctx ? 8224 : k === :log_floor ? 8192.0f0 : getfield(i.cfg, k) for k in fieldnames(Vallmo.Inkling2.Config))...)
+        @test Vallmo.Inkling2.logscale(Int32[8192], cfg_long, Float64)[1] ≈ 1.0
+        @test Vallmo.Inkling2.logscale(Int32[8210], cfg_long, Float64)[1] > 1.0
+        l_full = findfirst(!, cfg_long.sliding)
+        app_full = findfirst(==(l_full), Vallmo.Inkling2.applications(cfg_long))
+        lw = w.layers[l_full].attn
+        s_new = deepcopy(Vallmo.states(cfg_long, 1, zeros(Float64, 0))[app_full])
+        s_ref = deepcopy(s_new)
+        k_hist = 0.2 .* randn(rng, Float64, size(s_new.K, 1), size(s_new.K, 2), 8190, 1)
+        v_hist = 0.2 .* randn(rng, Float64, size(s_new.V, 1), size(s_new.V, 2), 8190, 1)
+        s_new.K[:, :, 1:8190, :] .= k_hist; s_ref.K[:, :, 1:8190, :] .= k_hist
+        s_new.V[:, :, 1:8190, :] .= v_hist; s_ref.V[:, :, 1:8190, :] .= v_hist
+        for pos in (reshape(Int32.(8191:8200), :, 1), Int32[8201; 8202; 0; 0][:, 1:1], reshape(Int32[8203], 1, 1))
+            Tlen = size(pos, 1)
+            xq = 0.2 .* randn(rng, Float64, cfg_long.D, Tlen, 1)
+            xk = 0.2 .* randn(rng, Float64, cfg_long.D, Tlen, 1)
+            xv = 0.2 .* randn(rng, Float64, cfg_long.D, Tlen, 1)
+            y_new = Vallmo.Inkling2.attention!(s_new, lw, cfg_long, xq, xk, xv, pos, false)
+            y_ref = attention_ring_ref!(s_ref, lw, cfg_long, xq, xk, xv, pos, false)
+            @test all(isfinite, y_new)
+            @test isapprox(y_new, y_ref; rtol = 1e-11, atol = 1e-12)
+            @test agree_states(s_new, s_ref; rtol = 1e-12)
+        end
     end
 end
 

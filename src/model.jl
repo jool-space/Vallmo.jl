@@ -159,6 +159,13 @@ sigmoid(x) = 1 / (1 + exp(-wide(x)))
 softplus(x) = log1p(exp(wide(x)))
 softcap(x, cap) = cap * tanh(wide(x) / cap)
 
+# Numerically stable log-sum-exp along `dims`. Backends with a fused
+# online-softmax primitive (such as `Tempest.logsumexp`) specialize it.
+function logsumexp(x; dims = :)
+    m = maximum(x; dims)
+    m .+ log.(sum(exp.(x .- m); dims))
+end
+
 # The checkpoint's linears are (in, out). `linear` reads its input in the
 # weights' element type and returns in it, accumulating wider; `linear32`
 # keeps both operands wide (routers, controller gates).

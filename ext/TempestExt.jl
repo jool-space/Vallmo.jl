@@ -8,6 +8,8 @@ const CUDA_TARGET = Tempest.CUDATarget(:full, true, ())
 
 Vallmo.program(b::TempestBackend, f, args...) = compile(f, args...; b.options...)
 
+Vallmo.logsumexp(x::Tempest.Compiler.TracedArray; dims = :) = Tempest.logsumexp(x; dims)
+
 function Vallmo.with_device(f, ::TempestBackend, dev)
     dev === nothing && return f()
     Tempest.Compiler.on_device(f, CUDA_TARGET, dev)
