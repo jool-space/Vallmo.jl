@@ -27,7 +27,7 @@
 module Inkling2
 
 using Einops
-import ..wide, ..sigmoid, ..softcap, ..linear, ..linear32, ..rms, ..topk, ..gather_rows, ..tree, ..Tree, ..stored, ..content_text
+import ..wide, ..sigmoid, ..softcap, ..linear, ..linear32, ..rms, ..topk, ..gather_rows, ..tree, ..Tree, ..stored, ..content_text, ..zeroed
 import ..trunk!, ..head, ..with_ctx, ..states, ..model_weights, ..embedding, ..chat_prompt, ..reply_channels, ..register_family!
 
 # A config is constants, every field a number or a tuple of them: a compiler
@@ -112,15 +112,15 @@ applications(cfg) = (core = core_layers(cfg);
 # sliding window's holds the window, which is all its queries read.
 ring(cfg, sliding) = sliding ? min(cfg.window, cfg.Ctx) : cfg.Ctx
 
-function states(cfg::Config, B, like::AbstractArray)
+function states(cfg::Config, B, like::AbstractArray; alloc = (_, T, dims...) -> zeroed(like, T, dims...))
     (; D, convK) = cfg
-    zeroed(dims...) = fill!(similar(like, eltype(like), dims), zero(eltype(like)))
+    T = eltype(like)
     Tuple(begin
         _, Hkv, Dh = cfg.sliding[l] ? cfg.swa : cfg.full
         L = ring(cfg, cfg.sliding[l])
-        (K = zeroed(Dh, Hkv, L, B), V = zeroed(Dh, Hkv, L, B),
-         kconv = zeroed(Dh * Hkv, convK - 1, B), vconv = zeroed(Dh * Hkv, convK - 1, B),
-         aconv = zeroed(D, convK - 1, B), mconv = zeroed(D, convK - 1, B))
+        (K = alloc(l, T, Dh, Hkv, L, B), V = alloc(l, T, Dh, Hkv, L, B),
+         kconv = alloc(l, T, Dh * Hkv, convK - 1, B), vconv = alloc(l, T, Dh * Hkv, convK - 1, B),
+         aconv = alloc(l, T, D, convK - 1, B), mconv = alloc(l, T, D, convK - 1, B))
     end for l in applications(cfg))
 end
 

@@ -19,7 +19,7 @@ module Qwen35
 
 using Einops
 using Statistics: mean
-import ..wide, ..residual, ..silu, ..sigmoid, ..softplus, ..linear, ..rms, ..unit, ..tree, ..content_text
+import ..wide, ..residual, ..silu, ..sigmoid, ..softplus, ..linear, ..rms, ..unit, ..tree, ..content_text, ..zeroed
 import ..trunk!, ..head, ..with_ctx, ..states, ..model_weights, ..embedding, ..chat_prompt, ..reply_channels, ..register_family!
 
 # What the model reads of a checkpoint's config, under the names its code
@@ -91,15 +91,14 @@ embedding(w, ::Config) = w.embed_tokens.weight
 # The states of B sequences, empty: arrays of the kind of `like` (an `Array`,
 # a `CuArray`), the caches and the conv's inputs in its element type, the delta
 # rule's S at least in Float32, as the rule below computes it.
-function states(cfg::Config, B, like::AbstractArray)
+function states(cfg::Config, B, like::AbstractArray; alloc = (_, T, dims...) -> zeroed(like, T, dims...))
     (; Dh, Hkv, Ctx, DkL, HkL, DvL, HvL, convK, layer_types) = cfg
-    zeroed(T, dims...) = fill!(similar(like, T, dims), zero(T))
     low, high = eltype(like), promote_type(eltype(like), Float32)
     n = 2DkL * HkL + DvL * HvL
     Tuple(kind == "full_attention" ?
-        (K = zeroed(low, Dh, Hkv, Ctx, B), V = zeroed(low, Dh, Hkv, Ctx, B)) :
-        (S = zeroed(high, DkL, DvL, HvL, B), conv = zeroed(low, n, convK, B))
-        for kind in layer_types)
+        (K = alloc(l, low, Dh, Hkv, Ctx, B), V = alloc(l, low, Dh, Hkv, Ctx, B)) :
+        (S = alloc(l, high, DkL, DvL, HvL, B), conv = alloc(l, low, n, convK, B))
+        for (l, kind) in enumerate(layer_types))
 end
 
 # Qwen's norm weighs by 1 + w.

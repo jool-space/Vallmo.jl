@@ -22,8 +22,8 @@ struct Job
     out     :: Channel{Any}    # (:delta, str)… then (:done, meta) | (:error, msg)
 end
 
-copy_states!(to, from) = foreach(copyto!, Vallmo.arrays(to), Vallmo.arrays(from))
-empty_states!(s) = foreach(x -> fill!(x, zero(eltype(x))), Vallmo.arrays(s))
+copy_states!(model, to, from) = Vallmo.copy_states!(model, to, from)
+empty_states!(model, s) = Vallmo.zero_states!(model, s)
 
 # Streaming decodes the whole accumulated sequence each token and emits the
 # byte-suffix beyond what was already sent — append-only for byte-level BPE,
@@ -47,16 +47,16 @@ function serve_worker(model, tok, jobs)
             ids = job.ids
             Tc = length(cached)
             if 0 < Tc < length(ids) && Base.view(ids, 1:Tc) == cached   # Base.: Tachikoma claims `view`
-                copy_states!(states, snap)
+                copy_states!(model, states, snap)
             else
-                empty_states!(states)
+                empty_states!(model, states)
                 Tc = 0
             end
             cached = Int32[]        # invalid until the new snapshot lands
             t0 = time()
             next = Vallmo.prefill!(model, states, ids[Tc+1:end]; from = Tc)
             prefill_s = time() - t0
-            copy_states!(snap, states)
+            copy_states!(model, snap, states)
             cached = ids
             Tc > 0 && @info "prefix cache: reused $Tc tokens, prefilled $(length(ids) - Tc)"
 
@@ -226,13 +226,14 @@ end
 # a device stack.
 const BACKENDS = Dict(
     "tempest"  => ([:Tempest, :CUDACore, :cuTile, :cuBLAS, :cuDNN],
-                   M -> Vallmo.TempestBackend(M.CUDACore.CuArray)),
-    "reactant" => ([:Reactant], M -> Vallmo.ReactantBackend()),
-    "eager"    => ([:CUDA], M -> Vallmo.Eager(M.CUDA.CuArray)),
-    "cpu"      => (Symbol[], M -> Vallmo.Eager()))
+                   (M, devices) -> Vallmo.TempestBackend(M.CUDACore.CuArray; devices)),
+    "reactant" => ([:Reactant], (M, _) -> Vallmo.ReactantBackend()),
+    "eager"    => ([:CUDA], (M, _) -> Vallmo.Eager(M.CUDA.CuArray)),
+    "cpu"      => (Symbol[], (M, _) -> Vallmo.Eager()))
 
-function load_backend(name)
+function load_backend(name; devices = nothing)
     haskey(BACKENDS, name) || error("--backend is one of $(join(sort(collect(keys(BACKENDS))), ", ")), not $name")
+    devices !== nothing && name != "tempest" && error("--devices is only supported with --backend tempest")
     packages, make = BACKENDS[name]
     for p in packages
         try
@@ -241,7 +242,7 @@ function load_backend(name)
             error("--backend $name needs $p in the environment vallmo runs in ($(Base.active_project())): $(sprint(showerror, err))")
         end
     end
-    Base.invokelatest(make, @__MODULE__)
+    Base.invokelatest(make, @__MODULE__, devices)
 end
 
 # ── main ─────────────────────────────────────────────────────────────────────
@@ -250,15 +251,18 @@ function parse_args(args)
     cfg = Dict("--model" => joinpath(homedir(), "models", "Qwen", "Qwen3.5-4B"),
                "--host" => "127.0.0.1", "--port" => "8080",
                "--ctx" => "4096", "--max-new" => "2048",
-               "--tokenizer" => "", "--backend" => "tempest")
+               "--tokenizer" => "", "--backend" => "tempest",
+               "--devices" => "")
     for i in 1:2:length(args)
         haskey(cfg, args[i]) || error("unknown flag $(args[i]); knows $(join(sort(collect(keys(cfg))), ", "))")
         i + 1 <= length(args) || error("$(args[i]) needs a value")
         cfg[args[i]] = args[i+1]
     end
+    devices = isempty(cfg["--devices"]) ? nothing : Tuple(parse.(Int, split(cfg["--devices"], ',')))
     return (; model_path = abspath(expanduser(cfg["--model"])), host = cfg["--host"],
         port = parse(Int, cfg["--port"]), ctx = parse(Int, cfg["--ctx"]),
         max_new = parse(Int, cfg["--max-new"]), backend = cfg["--backend"],
+        devices,
         tokenizer = isempty(cfg["--tokenizer"]) ? nothing :
                     abspath(expanduser(cfg["--tokenizer"])))
 end
@@ -283,8 +287,8 @@ Run the server; `args` are the CLI flags: `--model`, `--tokenizer`,
 """
 function serve(args::AbstractVector{<:AbstractString})
     cfg = parse_args(args)
-    @info "loading backend…" cfg.backend
-    backend = load_backend(cfg.backend)
+    @info "loading backend…" cfg.backend cfg.devices
+    backend = load_backend(cfg.backend; devices = cfg.devices)
     @info "loading tokenizer…"
     tok = load_tokenizer(cfg.model_path, cfg.tokenizer)
     @info "loading model…" cfg.model_path cfg.ctx

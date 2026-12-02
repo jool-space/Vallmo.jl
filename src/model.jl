@@ -43,6 +43,8 @@ function states end
 function model_weights end
 function embedding end
 
+zeroed(like::AbstractArray, T, dims...) = fill!(similar(like, T, dims), zero(T))
+
 # The prompt lengths the engine prefills a sequence in, a call each, longest
 # first and ending in 1.
 prefill_chunks(config) = (64, 16, 1)

@@ -42,6 +42,8 @@ const STEPS = parse(Int, option("--steps", "62"))
 const CHUNKS_ARG = option("--chunks", nothing)
 const CHUNKS_OPT = CHUNKS_ARG === nothing ? nothing : Tuple(parse.(Int, split(CHUNKS_ARG, ',')))
 const BATCHES = parse.(Int, split(option("--batches", "1,4,16"), ','))
+const DEVICES_ARG = option("--devices", nothing)
+const DEVICES_OPT = DEVICES_ARG === nothing ? nothing : Tuple(parse.(Int, split(DEVICES_ARG, ',')))
 const REFERENCE = option("--reference", nothing)
 const TSV = option("--tsv", joinpath(@__DIR__, "decode.tsv"))
 const NEW = 64
@@ -52,7 +54,7 @@ const PACKAGES = get(Dict("tempest" => [:Tempest, :CUDACore, :cuTile, :cuBLAS, :
     error("backend is tempest, reactant or eager, not $NAME")
 end
 foreach(p -> @eval(using $p), PACKAGES)
-backend() = NAME == "tempest" ? Vallmo.TempestBackend(CUDACore.CuArray) :
+backend() = NAME == "tempest" ? Vallmo.TempestBackend(CUDACore.CuArray; devices = DEVICES_OPT) :
     NAME == "reactant" ? Vallmo.ReactantBackend() : Vallmo.Eager(CUDA.CuArray)
 const VERSION_OF = getglobal(Main, first(PACKAGES))
 
@@ -65,8 +67,20 @@ function version(mod)
     commit = shell(`git -C $dir rev-parse --short HEAD`)
     isempty(commit) ? v : string(v, "@", commit, isempty(shell(`git -C $dir status --porcelain --untracked-files=no`)) ? "" : "+")
 end
-held() = (GC.gc(true); mib = shell(`nvidia-smi --query-compute-apps=pid,used_memory --format=csv,noheader,nounits`);
-    for l in split(mib, '\n'); p = split(l, ", "); length(p) == 2 && parse(Int, p[1]) == getpid() && return parse(Int, p[2]); end; -1)
+function held()
+    GC.gc(true)
+    mib = shell(`nvidia-smi --query-compute-apps=pid,used_memory --format=csv,noheader,nounits`)
+    total = 0
+    found = false
+    for l in split(mib, '\n')
+        p = split(l, ", ")
+        if length(p) == 2 && parse(Int, p[1]) == getpid()
+            total += parse(Int, p[2])
+            found = true
+        end
+    end
+    found ? total : -1
+end
 const ROW = (; date = string(now()), backend = NAME, version = version(VERSION_OF), vallmo = version(Vallmo),
     device = first(split(shell(`nvidia-smi --query-gpu=name --format=csv,noheader`), '\n')))
 function record(what, shape, value, unit)
@@ -149,9 +163,14 @@ for B in BATCHES
     tokens, positions = ids(zeros(Int32, 1, B)), ids(zeros(Int32, 1, B))
     function step!()
         fed .+= 1
-        copyto!(tokens, reshape(next, 1, B))
-        copyto!(positions, reshape(Int32.(fed), 1, B))
-        next = Array(Vallmo.forward!(m, batch, tokens, positions))
+        Vallmo.with_device_of(m.backend, tokens) do
+            copyto!(tokens, reshape(next, 1, B))
+            copyto!(positions, reshape(Int32.(fed), 1, B))
+        end
+        raw = Vallmo.forward!(m, batch, tokens, positions)
+        next = Vallmo.with_device_of(m.backend, raw) do
+            Array(raw)
+        end
     end
     step!()                                   # the warm-up
     Vallmo.synchronize(m.backend, batch)

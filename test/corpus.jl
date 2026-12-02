@@ -267,3 +267,82 @@ end
         @test Vallmo.stored(node, :u, BFloat16) == [1.0]
     end
 end
+
+struct FakeMultiBackend <: Vallmo.Backend
+    devs::Tuple{Vararg{Int}}
+    current::Base.RefValue{Int}
+    owners::IdDict{Any, Int}
+    touched::Vector{Tuple{Int, Int}}
+end
+FakeMultiBackend(devs) = FakeMultiBackend(Tuple(Int.(devs)), Ref(-1), IdDict{Any, Int}(), Tuple{Int, Int}[])
+Vallmo.devices(b::FakeMultiBackend) = b.devs
+function Vallmo.with_device(f, b::FakeMultiBackend, dev)
+    prev = b.current[]
+    b.current[] = dev
+    try
+        return f()
+    finally
+        b.current[] = prev
+    end
+end
+function Vallmo.with_device_of(f, b::FakeMultiBackend, x)
+    dev = b.owners[x]
+    push!(b.touched, (b.current[], dev))
+    Vallmo.with_device(f, b, dev)
+end
+function Vallmo.place(b::FakeMultiBackend, x)
+    y = copy(x)
+    b.owners[y] = b.current[]
+    y
+end
+
+@testset "multi-device placement" begin
+    q = CORPUS[2]
+    i = CORPUS[3]
+    @test_throws ArgumentError Vallmo.TempestBackend(Array; devices = ())
+    @test Vallmo.TempestBackend(Array; devices = [0, 2]).devices === (0, 2)
+
+    # Inkling-2: 6 layers across 3 devices (0, 1, 2)
+    bi = FakeMultiBackend((0, 1, 2))
+    wi = Vallmo.place_weights(bi, Vallmo.model_weights(i.st, i.cfg), i.cfg)
+    mi = Vallmo.Model(wi, i.cfg; backend = bi)
+    @test bi.owners[wi.embed.weight] == 0
+    @test bi.owners[wi.norm.weight] == 2
+    @test bi.owners[wi.unembed.weight] == 2
+    @test bi.owners[wi.attn_res.output_query] == 2
+    expected_dev(l) = (0, 1, 2)[(l - 1) * 3 ÷ 6 + 1]
+    for l in 1:6
+        @test bi.owners[Vallmo.first_leaf(wi.layers[l])] == expected_dev(l)
+        @test bi.owners[wi.attn_res.mlp_queries[l]] == expected_dev(l)
+    end
+    for k in 1:5
+        @test bi.owners[wi.attn_res.attn_queries[k]] == expected_dev(k + 1)
+    end
+
+    # States allocate each application on its layer's device
+    alloc_devs = Int[]
+    si = Vallmo.states(i.cfg, 1, Vallmo.embedding(wi, i.cfg); alloc = (l, T, dims...) -> begin
+        ref = Vallmo.first_leaf(wi.layers[l])
+        Vallmo.with_device_of(bi, ref) do
+            push!(alloc_devs, bi.current[])
+            y = fill!(similar(ref, T, dims), zero(T))
+            bi.owners[y] = bi.current[]
+            y
+        end
+    end)
+    apps = Vallmo.Inkling2.applications(i.cfg)
+    @test alloc_devs == [expected_dev(l) for l in apps for _ in 1:6]
+
+    # zero_states! switches to each state's owner device
+    empty!(bi.touched)
+    Vallmo.zero_states!(mi, si)
+    @test length(bi.touched) == length(collect(Vallmo.arrays(si)))
+    @test all(d == bi.owners[x] for ((_, d), x) in zip(bi.touched, Vallmo.arrays(si)))
+
+    # Qwen3.5: 4 layers across 2 devices (0, 1)
+    bq = FakeMultiBackend((0, 1))
+    wq = Vallmo.place_weights(bq, Vallmo.model_weights(q.st, q.cfg), q.cfg)
+    @test bq.owners[wq.embed_tokens.weight] == 0
+    @test bq.owners[wq.norm.weight] == 1
+    @test [bq.owners[Vallmo.first_leaf(wq.layers[l])] for l in 1:4] == [0, 0, 1, 1]
+end

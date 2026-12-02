@@ -33,6 +33,9 @@ abstract type Backend end
 place(b::Backend, x) = needs(b)
 program(b::Backend, f, args...) = needs(b)
 synchronize(b::Backend, x) = nothing
+devices(::Backend) = nothing
+with_device(f, ::Backend, dev) = f()
+with_device_of(f, ::Backend, x) = f()
 needs(b) = error("$(nameof(typeof(b))) needs its package: `using $(chopsuffix(string(nameof(typeof(b))), "Backend"))`")
 
 """
@@ -49,18 +52,31 @@ place(b::Eager, x) = b.array(x)
 program(::Eager, f, args...) = f
 
 """
-    TempestBackend(array = Array; options...)
+    TempestBackend(array = Array; devices = nothing, options...)
 
 `forward!` compiled by Tempest, `compile(forward!, args...; options...)`, on
 arrays made by `array`. Needs `using Tempest`; on the GPU, also the kernel
 packages Tempest's plans are to choose among (cuTile, cuBLAS, cuDNN).
+When `devices` is given (e.g. `(0, 1, 2)`), layers and their states are
+distributed across those devices and Tempest plans crossings between them.
 """
-struct TempestBackend{A, O} <: Backend
+struct TempestBackend{A, D, O} <: Backend
     array::A
+    devices::D
     options::O
 end
-TempestBackend(array = Array; options...) = TempestBackend(array, NamedTuple(options))
+function TempestBackend(array = Array; devices = nothing, options...)
+    devs = if devices === nothing
+        nothing
+    else
+        d = Tuple(Int.(devices))
+        isempty(d) && throw(ArgumentError("devices must not be empty"))
+        d
+    end
+    TempestBackend(array, devs, NamedTuple(options))
+end
 place(b::TempestBackend, x) = b.array(x)
+devices(b::TempestBackend) = b.devices
 
 """
     ReactantBackend()
@@ -101,7 +117,7 @@ caches hold `Ctx` positions, its weights placed as `backend` takes them.
 function load(path; Ctx, backend = Eager(), chunks = nothing)
     cj, tensors = open_checkpoint(path)
     cfg = config(cj; Ctx)
-    weights = GC.@preserve tensors mapleaves(x -> placed(backend, x), model_weights(tensors, cfg))
+    weights = GC.@preserve tensors place_weights(backend, model_weights(tensors, cfg), cfg)
     Model(weights, cfg; backend, chunks = something(chunks, prefill_chunks(cfg)))
 end
 
@@ -110,21 +126,113 @@ end
 # weight is placed as stored and made dense there (microscaling.jl), so its
 # dense values are the only copy held.
 placed(b::Backend, x) = place(b, prefetch(x))
-placed(b::Backend, q::BlockScaled) = dense(mapstored(x -> place(b, prefetch(x)), q))
+function placed(b::Backend, q::BlockScaled)
+    out = dense(mapstored(x -> place(b, prefetch(x)), q))
+    GC.gc(false)
+    out
+end
 
-# An array of the host's where the weights are: tokens and positions.
-on_device(m::Model, x::AbstractArray) = copyto!(similar(embedding(m.weights, m.config), eltype(x), size(x)), x)
+function place_weights(b::Backend, w, cfg)
+    devs = devices(b)
+    if devs === nothing
+        return mapleaves(x -> placed(b, x), w)
+    elseif length(devs) == 1
+        return with_device(b, only(devs)) do
+            mapleaves(x -> placed(b, x), w)
+        end
+    end
+    place_layers(b, w, devs)
+end
 
-# Empty states for B sequences alike the weights: where they are, the caches
-# in their element type (`states` of model.jl).
-states(m::Model, B) = states(m.config, B, embedding(m.weights, m.config))
+# Distribute a model tree across `devs`: layers split evenly across `devs`,
+# embeddings on `devs[1]`, final norm and head on `devs[end]`, and Inkling's
+# per-layer depth queries on their layer's device.
+function place_layers(b::Backend, w::Tree, devs)
+    hasproperty(w, :layers) || error("cannot distribute weights without :layers across devices $devs")
+    L = length(w.layers)
+    n = length(devs)
+    layer_dev(l) = devs[(l - 1) * n ÷ L + 1]
+    on(d, x) = with_device(b, d) do
+        mapleaves(y -> placed(b, y), x)
+    end
+    place_attn_res(ar::Tree) = Tree(NamedTuple(
+        k => if k === :attn_queries
+            [on(layer_dev(i + 1), q) for (i, q) in enumerate(v)]
+        elseif k === :mlp_queries
+            [on(layer_dev(l), q) for (l, q) in enumerate(v)]
+        elseif k === :output_query
+            on(devs[end], v)
+        else
+            on(devs[1], v)
+        end for (k, v) in pairs(ar)))
+    Tree(NamedTuple(
+        k => if k === :layers
+            [on(layer_dev(l), v[l]) for l in 1:L]
+        elseif k === :attn_res && v isa Tree
+            place_attn_res(v)
+        elseif k in (:norm, :unembed, :lm_head)
+            on(devs[end], v)
+        else
+            on(devs[1], v)
+        end for (k, v) in pairs(w)))
+end
+
+first_leaf(t::Tree) = first_leaf(first(values(getfield(t, :fields))))
+first_leaf(v::Vector{<:Union{Tree, AbstractArray}}) = first_leaf(first(v))
+first_leaf(x::AbstractArray) = x
+
+# An array of the host's where the embedding is: tokens and positions.
+function on_device(m::Model, x::AbstractArray)
+    emb = embedding(m.weights, m.config)
+    with_device_of(m.backend, emb) do
+        copyto!(similar(emb, eltype(x), size(x)), x)
+    end
+end
+
+# Empty states for B sequences alike the weights: each layer's caches on its
+# layer's device, in the weights' element type (`states` of model.jl).
+function states(m::Model, B)
+    emb = embedding(m.weights, m.config)
+    if !hasproperty(m.weights, :layers)
+        return with_device_of(m.backend, emb) do
+            states(m.config, B, emb)
+        end
+    end
+    layer_leaves = [first_leaf(l) for l in m.weights.layers]
+    states(m.config, B, emb; alloc = (l, T, dims...) -> begin
+        ref = layer_leaves[l]
+        with_device_of(m.backend, ref) do
+            fill!(similar(ref, T, dims), zero(T))
+        end
+    end)
+end
 
 arrays(states) = Iterators.flatten(states)
 
+function zero_states!(m::Model, s)
+    for x in arrays(s)
+        with_device_of(m.backend, x) do
+            fill!(x, zero(eltype(x)))
+        end
+    end
+    s
+end
+
+function copy_states!(m::Model, to, from)
+    for (x, y) in zip(arrays(to), arrays(from))
+        with_device_of(m.backend, x) do
+            copyto!(x, y)
+        end
+    end
+    to
+end
+
 # The states of one sequence set as sequence b of a batch's.
-function set!(batch, b, one)
+function set!(m::Model, batch, b, one)
     for (x, y) in zip(arrays(batch), arrays(one))
-        selectdim(x, ndims(x), b) .= selectdim(y, ndims(y), 1)
+        with_device_of(m.backend, x) do
+            selectdim(x, ndims(x), b) .= selectdim(y, ndims(y), 1)
+        end
     end
     batch
 end
@@ -171,7 +279,9 @@ function prefill!(m::Model, states, prompt; from = 0, chunks = m.chunks)
         next = forward!(m, states, tokens, positions)
         at += T
     end
-    Int32(only(Array(next)))
+    with_device_of(m.backend, next) do
+        Int32(only(Array(next)))
+    end
 end
 
 """
@@ -188,9 +298,9 @@ function prefill(m::Model, prompts; chunks = m.chunks)
     batch = states(m, B)
     one = B == 1 ? batch : states(m, 1)
     next = map(enumerate(prompts)) do (b, prompt)
-        b == 1 || foreach(x -> fill!(x, zero(eltype(x))), arrays(one))
+        b == 1 || zero_states!(m, one)
         token = prefill!(m, one, prompt; chunks)
-        B == 1 || set!(batch, b, one)
+        B == 1 || set!(m, batch, b, one)
         token
     end
     batch, next
@@ -215,9 +325,14 @@ function decode!(f, m::Model, states, next, fed; max_new, eos = m.config.eos)
     stopped(b) = last[b] == eos || new[b] >= max_new || at(b) > Ctx
     tokens, positions = on_device(m, zeros(Int32, 1, B)), on_device(m, zeros(Int32, 1, B))
     while !all(stopped, 1:B)
-        copyto!(tokens, reshape(last, 1, B))
-        copyto!(positions, reshape(Int32.(min.(at.(1:B), Ctx)), 1, B))
-        out = Array(forward!(m, states, tokens, positions))
+        with_device_of(m.backend, tokens) do
+            copyto!(tokens, reshape(last, 1, B))
+            copyto!(positions, reshape(Int32.(min.(at.(1:B), Ctx)), 1, B))
+        end
+        raw = forward!(m, states, tokens, positions)
+        out = with_device_of(m.backend, raw) do
+            Array(raw)
+        end
         for b in 1:B
             stopped(b) && continue
             last[b], new[b] = out[b], new[b] + 1
