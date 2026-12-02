@@ -45,16 +45,78 @@ function embedding end
 
 zeroed(like::AbstractArray, T, dims...) = fill!(similar(like, T, dims), zero(T))
 
-# The prompt lengths the engine prefills a sequence in, a call each, longest
-# first and ending in 1.
+# Default unpadded prefill chunk sizes (used by Eager; compiled backends that
+# support padded remainders default to `(256, 1)` in engine.jl).
 prefill_chunks(config) = (64, 16, 1)
 
 # ── shared entry points ──────────────────────────────────────────────────────
 
-# Greedy next token of each sequence after its last token, leaving `states`
-# updated in place.
+# Number of valid (positions > 0) tokens per sequence in a (T, B) positions matrix.
+valid_counts(positions) = vec(sum(positions .> 0; dims = 1))
+
+# Gather the last valid token's hidden state per sequence: (D, T, B) -> (D, B).
+function gather_last(x, positions)
+    size(x, 2) == 1 && return x[:, 1, :]
+    D, T, B = size(x)
+    last_t = max.(valid_counts(positions), 1)
+    lin = reshape(1:D, D, 1) .+ reshape((last_t .- 1) .* D .+ (0:B-1) .* (D * T), 1, B)
+    reshape(vec(x)[vec(lin)], D, B)
+end
+
+# Gather length-H contiguous slices starting at n_valid[b] + 1 along dim 2 of x (n, M, B).
+function gather_tail(x, n_valid, H)
+    n, M, B = size(x)
+    t_idx = reshape(1:H, 1, H, 1) .+ reshape(n_valid, 1, 1, B)
+    lin = reshape(1:n, n, 1, 1) .+ (t_idx .- 1) .* n .+ reshape((0:B-1) .* (n * M), 1, 1, B)
+    reshape(vec(x)[vec(lin)], n, H, B)
+end
+
+# Write x (Dh, Hkv, T, B) into cache (Dh, Hkv, L, B) at 1-based `positions` (T, B).
+# Padded entries (`positions == 0`) — and, on a ring shorter than T, entries
+# older than the last L valid positions — scatter idempotently to the last
+# valid slot (or slot 1 with its existing value when a sequence has no valid
+# tokens), keeping O(T) write traffic, exact length L, and zero write races.
+function write_kv!(cache, x, positions; ring::Bool = false)
+    Dh, Hkv, L, B = size(cache)
+    T = size(x, 3)
+    P = eltype(positions)
+    xc = eltype(cache) === eltype(x) ? x : eltype(cache).(x)
+    slot_of(p) = ring ? (mod.(p .- one(P), P(L)) .+ one(P)) : p
+    if T == 1
+        p_last = vec(positions)
+        has_valid = p_last .> 0
+        slot_last = ifelse.(has_valid, slot_of(p_last), one(P))
+        x_fb = ifelse.(reshape(has_valid, 1, 1, 1, B), xc, cache[:, :, 1:1, :])
+        for b in axes(positions, 2)
+            cache[:, :, slot_last[b:b], b:b] = x_fb[:, :, :, b:b]
+        end
+        return cache
+    end
+    n_valid = valid_counts(positions)
+    t_last = max.(n_valid, 1)
+    has_valid = n_valid .> 0
+    p_last = vec(positions)[t_last .+ (0:B-1) .* T]
+    slot_last = ifelse.(has_valid, slot_of(p_last), one(P))
+
+    s = Dh * Hkv
+    lin_x = reshape(1:s, Dh, Hkv, 1, 1) .+ reshape((t_last .- 1) .* s .+ (0:B-1) .* (s * T), 1, 1, 1, B)
+    x_last = reshape(vec(xc)[vec(lin_x)], Dh, Hkv, 1, B)
+    x_fb = ifelse.(reshape(has_valid, 1, 1, 1, B), x_last, cache[:, :, 1:1, :])
+
+    keep = ring ? ((positions .> 0) .& (positions .> reshape(p_last .- P(L), 1, B))) : (positions .> 0)
+    slots = ifelse.(keep, slot_of(positions), reshape(slot_last, 1, B))
+    vals = ifelse.(reshape(keep, 1, 1, T, B), xc, x_fb)
+
+    for b in axes(positions, 2)
+        cache[:, :, slots[:, b], b:b] = vals[:, :, :, b:b]
+    end
+    cache
+end
+
+# Greedy next token of each sequence after its last valid token, leaving
+# `states` updated in place.
 forward!(w, cfg, states, tokens, positions) =
-    argmax_rows(head(w, cfg, trunk!(w, cfg, states, tokens, positions)[:, end, :]))
+    argmax_rows(head(w, cfg, gather_last(trunk!(w, cfg, states, tokens, positions), positions)))
 
 # A training pass is a prefill of every sequence from its first position, so
 # its caches hold the T positions it writes and then reads, and its positions

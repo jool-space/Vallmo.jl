@@ -27,7 +27,7 @@
 module Inkling2
 
 using Einops
-import ..wide, ..sigmoid, ..softcap, ..linear, ..linear32, ..rms, ..topk, ..gather_rows, ..tree, ..Tree, ..stored, ..content_text, ..zeroed
+import ..wide, ..sigmoid, ..softcap, ..linear, ..linear32, ..rms, ..topk, ..gather_rows, ..tree, ..Tree, ..stored, ..content_text, ..zeroed, ..valid_counts, ..gather_tail, ..write_kv!
 import ..trunk!, ..head, ..with_ctx, ..states, ..model_weights, ..embedding, ..chat_prompt, ..reply_channels, ..register_family!
 
 # A config is constants, every field a number or a tuple of them: a compiler
@@ -155,29 +155,29 @@ end
 # ── short convolutions ───────────────────────────────────────────────────────
 
 # x (n, T, B) after the history's convK - 1 inputs, by lag: (n, k, T, B), lag
-# k - 1 at k; the history is left holding the last convK - 1 inputs.
-function lagged!(history, x)
+# k - 1 at k; the history is left holding the last convK - 1 valid inputs.
+function lagged!(history, x, n_valid)
     K = size(history, 2) + 1
     T = size(x, 2)
     inputs = hcat(history, x)
-    history .= inputs[:, end-K+2:end, :]
+    history .= gather_tail(inputs, n_valid, K - 1)
     stack((inputs[:, K-k+1:K-k+T, :] for k in 1:K); dims = 2)
 end
 
 # conv1d's taps (convK, 1, n) run oldest first; by lag they are reversed.
-function convolve!(history, weight, x)
+function convolve!(history, weight, x, n_valid)
     taps = @rearrange(wide(weight), "k 1 n -> n k")[:, end:-1:1]
-    y = @einsum(taps, wide(lagged!(history, x)), "n k, n k t b -> n t b")
+    y = @einsum(taps, wide(lagged!(history, x, n_valid)), "n k, n k t b -> n t b")
     eltype(x).((y .+ wide(x)) ./ sqrt(eltype(y)(size(taps, 2) + 1)))
 end
 
 # Taps of each head and token added to the static ones, projected from the
 # projection's input u.
-function convolve!(history, static, projection, x, u, Dh)
+function convolve!(history, static, projection, x, u, Dh, n_valid)
     K = size(static, 2)
     dynamic = @rearrange(wide(linear(projection, u)), "(k h) t b -> 1 h k t b"; k = K)
     taps = @rearrange(wide(static), "(d h) k -> d h k 1 1"; d = Dh) .+ dynamic
-    windows = @rearrange(wide(lagged!(history, x)), "(d h) k t b -> d h k t b"; d = Dh)
+    windows = @rearrange(wide(lagged!(history, x, n_valid)), "(d h) k t b -> d h k t b"; d = Dh)
     y = @rearrange(@reduce(sum, taps .* windows, "d h k t b -> d h 1 t b"), "d h 1 t b -> (d h) t b")
     eltype(x).((y .+ wide(x)) ./ sqrt(eltype(y)(2K + 1)))
 end
@@ -208,10 +208,11 @@ function attention!(state, w, cfg, xq, xk, xv, positions, sliding)
     end
     k = linear(w.wk_dv.weight, xk)
     v = linear(w.wv_dv.weight, xv)
-    k = sliding ? convolve!(state.kconv, w.k_sconv.weight, k) :
-        convolve!(state.kconv, w.k_sconv.static_w, w.k_sconv.weight_proj, k, xk, Dh)
-    v = sliding ? convolve!(state.vconv, w.v_sconv.weight, v) :
-        convolve!(state.vconv, w.v_sconv.static_w, w.v_sconv.weight_proj, v, xv, Dh)
+    n_valid = valid_counts(positions)
+    k = sliding ? convolve!(state.kconv, w.k_sconv.weight, k, n_valid) :
+        convolve!(state.kconv, w.k_sconv.static_w, w.k_sconv.weight_proj, k, xk, Dh, n_valid)
+    v = sliding ? convolve!(state.vconv, w.v_sconv.weight, v, n_valid) :
+        convolve!(state.vconv, w.v_sconv.static_w, w.v_sconv.weight_proj, v, xv, Dh, n_valid)
     k = T.(clip(@rearrange(k, "(d h) t b -> d h t b"; d = Dh), cfg.qk_clip))
     v = T.(rms(@rearrange(v, "(d h) t b -> d h t b"; d = Dh), cfg.eps))
 
@@ -250,15 +251,8 @@ function back(cache, positions)
     @rearrange(positions, "t b -> 1 t b") .- (before .- mod.(before .- axes(cache, 3), L))
 end
 
-# The call's keys or values into the ring at their positions' slots, each
-# sequence at its own; of a call longer than the ring, its last L.
-function write!(cache, x, positions)
-    L, n = size(cache, 3), size(x, 3)
-    kept = max(1, n - L + 1):n
-    for b in axes(positions, 2)
-        cache[:, :, mod.(positions[kept, b] .- 1, L) .+ 1, b:b] = x[:, :, kept, b:b]
-    end
-end
+# The call's valid keys or values into the ring at their positions' slots.
+write!(cache, x, positions) = write_kv!(cache, x, positions; ring = true)
 
 # ── mixture of experts ───────────────────────────────────────────────────────
 
@@ -304,13 +298,14 @@ function layer!(state, lw, queries, cfg, x, blocks, positions, boundary, sliding
     xk = rmsnorm(inputs[2], norms[2].weight, eps)
     xv = rmsnorm(inputs[3], norms[3].weight, eps)
     h = attention!(state, lw.attn, cfg, xq, xk, xv, positions, sliding)
-    h = wide(convolve!(state.aconv, lw.attn_sconv.weight, h))
+    n_valid = valid_counts(positions)
+    h = wide(convolve!(state.aconv, lw.attn_sconv.weight, h, n_valid))
 
     blocks = boundary ? (blocks..., x) : blocks
     stream = boundary ? h : wide(x) .+ h
     m = depth(blocks, stream, queries.mlp, eps)[:, 1, :, :]
     m = messages === nothing ? m : control(lw.controllers.mlp, m, messages[:, 4, :, :], eps)
-    m = convolve!(state.mconv, lw.mlp_sconv.weight, moe(lw.mlp, cfg, rmsnorm(m, lw.mlp_norm.weight, eps)))
+    m = convolve!(state.mconv, lw.mlp_sconv.weight, moe(lw.mlp, cfg, rmsnorm(m, lw.mlp_norm.weight, eps)), n_valid)
     eltype(x).(stream .+ m), blocks
 end
 
