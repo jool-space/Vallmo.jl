@@ -18,6 +18,21 @@ end
     @test compile(x -> Vallmo.topk(x, 8), x)(x) == Vallmo.topk(x, 8)
 end
 
+@testset "Tempest padded prefill: $(c.name)" for c in CORPUS
+    p = c.prompts[3]   # length 5 -> pads into (8, 1) when pad_cutoff = 1
+    eager_m = corpus_model(c, Float32)
+    s_ref = Vallmo.states(eager_m, 1)
+    tok_ref = Vallmo.prefill!(eager_m, s_ref, p; chunks = (1,))
+
+    compiled = Vallmo.Model(corpus_model(c, Float32).weights, c.cfg;
+                            backend = Vallmo.TempestBackend(), chunks = (8, 1), pad_cutoff = 1)
+    s_pad = Vallmo.states(compiled, 1)
+    tok_pad = Vallmo.prefill!(compiled, s_pad, p)
+    @test tok_pad == tok_ref
+    @test agree_states(s_pad, s_ref; rtol = 1e-4)
+    @test sort(collect(keys(compiled.programs))) == [(8, 1)]
+end
+
 @testset "Tempest loss gradient: $(c.name)" for c in CORPUS[1:2]
     cfg = c.cfg
     w = typed_weights(c, Float64)

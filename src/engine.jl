@@ -77,6 +77,8 @@ function TempestBackend(array = Array; devices = nothing, options...)
 end
 place(b::TempestBackend, x) = b.array(x)
 devices(b::TempestBackend) = b.devices
+pads_prefill(::Backend) = false
+pads_prefill(::TempestBackend) = true
 
 """
     ReactantBackend()
@@ -85,31 +87,40 @@ devices(b::TempestBackend) = b.devices
 programs write in place. Needs `using Reactant`.
 """
 struct ReactantBackend <: Backend end
+pads_prefill(::ReactantBackend) = true
+
+default_chunks(b::Backend, cfg) = pads_prefill(b) ? (256, 1) : prefill_chunks(cfg)
+
+function cap_chunks(sizes, Ctx)
+    1 in sizes || throw(ArgumentError("chunk sizes $sizes cannot cut every length without 1"))
+    Tuple(sort!(unique(Int[min(s, Ctx) for s in sizes]); rev = true))
+end
 
 # ── the model ────────────────────────────────────────────────────────────────
 
 """
-    Model(weights, config; backend = Eager(), chunks = prefill_chunks(config))
+    Model(weights, config; backend = Eager(), chunks = default_chunks(backend, config))
 
 The model's weights, the checkpoint's tree as `forward!` reads it, placed as
 `backend` takes them, its `config`, the prompt lengths it prefills in
-(`chunks`, its family's by default), and the programs: what `backend` makes
-of `forward!` for each shape of call, (T, B), the first time a call of that
-shape is made.
+(`chunks`, `(256, 1)` on compiled backends and `(64, 16, 1)` on `Eager`, capped
+at `config.Ctx`), and the programs: what `backend` makes of `forward!` for each
+shape of call, (T, B), the first time a call of that shape is made.
 """
 struct Model{W, C, B <: Backend}
     weights::W
     config::C
     backend::B
     chunks::Tuple{Vararg{Int}}
+    pad_cutoff::Base.RefValue{Int}
     programs::Dict{Tuple{Int, Int}, Any}
 end
 
-Model(weights, config; backend = Eager(), chunks = prefill_chunks(config)) =
-    Model(weights, config, backend, Tuple(chunks), Dict{Tuple{Int, Int}, Any}())
+Model(weights, config; backend = Eager(), chunks = default_chunks(backend, config), pad_cutoff::Int = 7) =
+    Model(weights, config, backend, cap_chunks(chunks, config.Ctx), Ref(max(pad_cutoff, 1)), Dict{Tuple{Int, Int}, Any}())
 
 """
-    load(path; Ctx, backend = Eager(), chunks = prefill_chunks(config))
+    load(path; Ctx, backend = Eager(), chunks = default_chunks(backend, config))
 
 The checkpoint at `path` (a directory or a .gguf) as a [`Model`](@ref) whose
 caches hold `Ctx` positions, its weights placed as `backend` takes them.
@@ -118,7 +129,7 @@ function load(path; Ctx, backend = Eager(), chunks = nothing)
     cj, tensors = open_checkpoint(path)
     cfg = config(cj; Ctx)
     weights = GC.@preserve tensors place_weights(backend, model_weights(tensors, cfg), cfg)
-    Model(weights, cfg; backend, chunks = something(chunks, prefill_chunks(cfg)))
+    Model(weights, cfg; backend, chunks = something(chunks, default_chunks(backend, cfg)))
 end
 
 # A leaf of the weights as the backend holds it; each weight's pages are asked
@@ -250,34 +261,59 @@ function forward!(m::Model, states, tokens, positions)
     f(m.weights, m.config, states, tokens, positions)
 end
 
-# n cut greedily into the sizes, largest first, which must hold 1:
-# 367 = 5·64 + 2·16 + 15·1.
-function chunked(n, sizes)
+# Cut `n` tokens into `(call_T, valid_T)` steps using `sizes` (which must hold 1).
+# Full chunks (> 1) run largest-first; the final remainder `r < T_min` pads into
+# `(T_min, r)` when `pad && r > pad_cutoff`, otherwise runs `r` steps of `(1, 1)`.
+function prefill_steps(n, sizes; pad::Bool = false, pad_cutoff::Int = 7)
     1 in sizes || throw(ArgumentError("chunk sizes $sizes cannot cut every length without 1"))
-    out = Int[]
-    for s in sort(collect(sizes); rev = true), _ in 1:n÷s
-        push!(out, s)
+    big = sort!(filter(>(1), unique(collect(Int, sizes))); rev = true)
+    steps = Tuple{Int, Int}[]
+    for s in big, _ in 1:n÷s
+        push!(steps, (s, s))
         n -= s
     end
-    out
+    if n > 0
+        if pad && !isempty(big) && n > pad_cutoff
+            push!(steps, (last(big), n))
+        else
+            for _ in 1:n
+                push!(steps, (1, 1))
+            end
+        end
+    end
+    steps
 end
+
+# n cut greedily into the sizes, largest first, which must hold 1:
+# 367 = 5·64 + 2·16 + 15·1.
+chunked(n, sizes) = first.(prefill_steps(n, sizes; pad = false))
 
 """
     prefill!(model, states, prompt; from = 0, chunks = model.chunks) -> token
 
 A prompt of one sequence into its `states` (of one sequence), at positions
 `from + 1` on, in chunks of the sizes given, each a program; returns the
-token after it. From 0 the states are to be empty; from `n` they are to hold
-the sequence's first `n` tokens, and the prompt goes on from there.
+token after it. On compiled backends (`pads_prefill`), a final remainder larger
+than `model.pad_cutoff[]` runs as one right-padded call of the smallest
+multi-token chunk in `chunks` (`positions == 0` for padded entries).
 """
 function prefill!(m::Model, states, prompt; from = 0, chunks = m.chunks)
     from + length(prompt) <= m.config.Ctx || throw(ArgumentError("$from + $(length(prompt)) tokens do not fit Ctx = $(m.config.Ctx)"))
     at, next = 0, nothing
-    for T in chunked(length(prompt), chunks)
-        tokens = on_device(m, reshape(Int32.(prompt[at+1:at+T]), T, 1))
-        positions = on_device(m, reshape(Int32.(from+at+1:from+at+T), T, 1))
+    for (T, valid) in prefill_steps(length(prompt), chunks; pad = pads_prefill(m.backend), pad_cutoff = m.pad_cutoff[])
+        if valid == T
+            tok_host = reshape(Int32.(prompt[at+1:at+T]), T, 1)
+            pos_host = reshape(Int32.(from+at+1:from+at+T), T, 1)
+        else
+            tok_host = fill(Int32(prompt[at+valid]), T, 1)
+            tok_host[1:valid, 1] .= Int32.(prompt[at+1:at+valid])
+            pos_host = zeros(Int32, T, 1)
+            pos_host[1:valid, 1] .= Int32.(from+at+1:from+at+valid)
+        end
+        tokens = on_device(m, tok_host)
+        positions = on_device(m, pos_host)
         next = forward!(m, states, tokens, positions)
-        at += T
+        at += valid
     end
     with_device_of(m.backend, next) do
         Int32(only(Array(next)))
@@ -325,9 +361,10 @@ function decode!(f, m::Model, states, next, fed; max_new, eos = m.config.eos)
     stopped(b) = last[b] == eos || new[b] >= max_new || at(b) > Ctx
     tokens, positions = on_device(m, zeros(Int32, 1, B)), on_device(m, zeros(Int32, 1, B))
     while !all(stopped, 1:B)
+        pos = Int32[stopped(b) ? 0 : min(at(b), Ctx) for b in 1:B]
         with_device_of(m.backend, tokens) do
             copyto!(tokens, reshape(last, 1, B))
-            copyto!(positions, reshape(Int32.(min.(at.(1:B), Ctx)), 1, B))
+            copyto!(positions, reshape(pos, 1, B))
         end
         raw = forward!(m, states, tokens, positions)
         out = with_device_of(m.backend, raw) do

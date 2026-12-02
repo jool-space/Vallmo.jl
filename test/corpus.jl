@@ -359,3 +359,110 @@ end
     @test bq.owners[wq.norm.weight] == 1
     @test [bq.owners[Vallmo.first_leaf(wq.layers[l])] for l in 1:4] == [0, 0, 1, 1]
 end
+
+@testset "padded prefill and positions == 0 masking" begin
+    # Policy & chunking helpers
+    @test !Vallmo.pads_prefill(Vallmo.Eager())
+    @test Vallmo.pads_prefill(Vallmo.TempestBackend())
+    @test Vallmo.pads_prefill(Vallmo.ReactantBackend())
+    @test Vallmo.cap_chunks((256, 1), 64) == (64, 1)
+    @test Vallmo.cap_chunks((256, 1), 4096) == (256, 1)
+    @test Vallmo.prefill_steps(63, (256, 1); pad = true, pad_cutoff = 7) == [(256, 63)]
+    @test Vallmo.prefill_steps(5, (256, 1); pad = true, pad_cutoff = 7) == fill((1, 1), 5)
+    @test Vallmo.prefill_steps(63, (256, 1); pad = false, pad_cutoff = 7) == fill((1, 1), 63)
+    @test Vallmo.prefill_steps(63, (64, 16, 1); pad = true, pad_cutoff = 7) == [(16, 16), (16, 16), (16, 16), (16, 15)]
+    @test Vallmo.prefill_steps(19, (64, 16, 1); pad = true, pad_cutoff = 7) == [(16, 16), (1, 1), (1, 1), (1, 1)]
+
+    # Build interleaved Qwen3.5 (full_attention before linear_attention) to test DeltaNet NaN-safety
+    qicj, qist = tiny_qwen35_checkpoint(; layer_types = ["full_attention", "linear_attention", "full_attention", "linear_attention"])
+    qicfg = Vallmo.config(qicj; Ctx = 24)
+    qivocab = size(qist["model.language_model.embed_tokens.weight"], 2)
+    qicase = CorpusCase("Qwen3.5-interleaved", qicj, qist, qicfg, qivocab, 6, 4, (6, 2, 4),
+                        [Int32.(rand(MersenneTwister(b + 50), 1:qivocab, n)) for (b, n) in enumerate((7, 2, 5))])
+
+    for c in [CORPUS; qicase], (El, rtol) in ((Float64, 1e-11), (BFloat16, 2e-2))
+        w = typed_weights(c, El)
+        cfg = c.cfg
+        rng = MersenneTwister(77)
+
+        # 1. Right-padded (T, 1) vs unpadded (n, 1) + subsequent decode steps
+        T = c.name == "Inkling-2" ? 9 : 6     # T = 9 > window = 4 exercises Inkling-2 SWA ring wrap
+        valid_lens = c.name == "Inkling-2" ? (1, 3, 7, 8) : (1, 3, 5)
+        for n in valid_lens
+            p = Int32.(rand(rng, 1:c.vocab, n))
+            s_ref = Vallmo.states(cfg, 1, zeros(El, 0))
+            x_ref = Vallmo.trunk!(w, cfg, s_ref, reshape(p, n, 1), reshape(Int32.(1:n), n, 1))
+            logits_ref = Vallmo.head(w, cfg, x_ref[:, end, :])
+
+            tok_pad = fill(p[end], T, 1)
+            tok_pad[1:n, 1] .= p
+            pos_pad = zeros(Int32, T, 1)
+            pos_pad[1:n, 1] .= Int32.(1:n)
+            s_pad = Vallmo.states(cfg, 1, zeros(El, 0))
+            x_pad = Vallmo.trunk!(w, cfg, s_pad, tok_pad, pos_pad)
+            logits_pad = Vallmo.head(w, cfg, Vallmo.gather_last(x_pad, pos_pad))
+
+            @test all(isfinite, logits_pad)
+            @test isapprox(logits_pad, logits_ref; rtol)
+            @test agree_states(s_pad, s_ref; rtol)
+
+            # Decode 2 steps after padded vs unpadded prefill
+            for step in 1:2
+                tok = Int32[mod1(step + 3, c.vocab);;]
+                pos = Int32[n + step;;]
+                lr = Vallmo.head(w, cfg, Vallmo.trunk!(w, cfg, s_ref, tok, pos)[:, 1, :])
+                lp = Vallmo.head(w, cfg, Vallmo.trunk!(w, cfg, s_pad, tok, pos)[:, 1, :])
+                @test isapprox(lp, lr; rtol)
+            end
+            @test agree_states(s_pad, s_ref; rtol)
+        end
+
+        # 2. B = 3 mixed batch starting from NON-EMPTY state with an idle slot (n_valid = (6, 2, 0))
+        init_toks = [Int32.(rand(rng, 1:c.vocab, 3)) for _ in 1:3]
+        s_each = map(init_toks) do p
+            s1 = Vallmo.states(cfg, 1, zeros(El, 0))
+            Vallmo.trunk!(w, cfg, s1, reshape(p, 3, 1), reshape(Int32.(1:3), 3, 1))
+            s1
+        end
+        s_batch = together_states(s_each...)
+        idle_before = deepcopy(sequence_states(s_batch, 3))
+
+        p1 = Int32.(rand(rng, 1:c.vocab, 6))
+        p2 = Int32.(rand(rng, 1:c.vocab, 2))
+        tok_b = ones(Int32, 6, 3)
+        tok_b[1:6, 1] .= p1
+        tok_b[1:2, 2] .= p2
+        pos_b = zeros(Int32, 6, 3)
+        pos_b[1:6, 1] .= Int32.(4:9)
+        pos_b[1:2, 2] .= Int32.(4:5)
+        # column 3 stays all 0 (idle)
+
+        xb = Vallmo.trunk!(w, cfg, s_batch, tok_b, pos_b)
+        lb = Vallmo.head(w, cfg, Vallmo.gather_last(xb, pos_b))
+
+        # Reference unpadded runs for slots 1 and 2 from their same non-empty states
+        x1 = Vallmo.trunk!(w, cfg, s_each[1], reshape(p1, 6, 1), reshape(Int32.(4:9), 6, 1))
+        l1 = Vallmo.head(w, cfg, x1[:, end, :])
+        x2 = Vallmo.trunk!(w, cfg, s_each[2], reshape(p2, 2, 1), reshape(Int32.(4:5), 2, 1))
+        l2 = Vallmo.head(w, cfg, x2[:, end, :])
+
+        @test isapprox(lb[:, 1:1], l1; rtol)
+        @test isapprox(lb[:, 2:2], l2; rtol)
+        @test agree_states(sequence_states(s_batch, 1), s_each[1]; rtol)
+        @test agree_states(sequence_states(s_batch, 2), s_each[2]; rtol)
+        # Idle slot 3 must be exact == to its pre-call non-empty state
+        idle_after = sequence_states(s_batch, 3)
+        @test all(x == y for (x, y) in zip(Vallmo.arrays(idle_after), Vallmo.arrays(idle_before)))
+    end
+
+    # 3. decode! freezes stopped sequence's state when another sequence keeps generating
+    c = CORPUS[1]
+    m = corpus_model(c, Float64)
+    ahead = Vallmo.generate(m, c.prompts[1:2]; max_new = 5, eos = NEVER_EOS, chunks = (4, 1))
+    eos_tok = ahead[1][2]  # force seq 1 to stop after 2 generated tokens while seq 2 keeps going
+    s_short, n_short = Vallmo.prefill(m, [c.prompts[1]]; chunks = (4, 1))
+    Vallmo.decode!((_, _) -> nothing, m, s_short, n_short, [length(c.prompts[1])]; max_new = 2, eos = eos_tok)
+    s_both, n_both = Vallmo.prefill(m, c.prompts[1:2]; chunks = (4, 1))
+    Vallmo.decode!((_, _) -> nothing, m, s_both, n_both, length.(c.prompts[1:2]); max_new = 5, eos = eos_tok)
+    @test agree_states(sequence_states(s_both, 1), s_short; rtol = 1e-12)
+end

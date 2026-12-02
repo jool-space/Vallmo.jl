@@ -11,7 +11,7 @@
 module Llama
 
 using Einops
-import ..wide, ..residual, ..silu, ..linear, ..rms, ..tree, ..content_text, ..zeroed
+import ..wide, ..residual, ..silu, ..linear, ..rms, ..tree, ..content_text, ..zeroed, ..write_kv!
 import ..trunk!, ..head, ..with_ctx, ..states, ..model_weights, ..embedding, ..chat_prompt, ..register_family!
 
 Base.@kwdef struct Config
@@ -120,13 +120,11 @@ function attention!(state, w, cfg, x, positions)
     v = @rearrange(linear(w.v_proj.weight, x), "(d h) t b -> d h t b"; d = Dh)
 
     (; K, V) = state
-    for b in axes(positions, 2)
-        K[:, :, positions[:, b], b:b] = k[:, :, :, b:b]
-        V[:, :, positions[:, b], b:b] = v[:, :, :, b:b]
-    end
+    write_kv!(K, k, positions)
+    write_kv!(V, v, positions)
 
     scores = @einsum(K, eltype(K).(q), "d h c b, d (g h) t b -> c g h t b") ./ sqrt(Float32(Dh))
-    seen = axes(K, 3) .<= @rearrange(positions, "t b -> 1 1 1 t b")
+    seen = axes(K, 3) .<= @rearrange(max.(positions, one(eltype(positions))), "t b -> 1 1 1 t b")
     scores = ifelse.(seen, scores, typemin(eltype(scores)))
     p = exp.(scores .- @reduce(maximum, scores, "c g h t b -> 1 g h t b"))
     p = p ./ @reduce(sum, p, "c g h t b -> 1 g h t b")

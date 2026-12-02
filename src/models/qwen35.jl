@@ -19,7 +19,7 @@ module Qwen35
 
 using Einops
 using Statistics: mean
-import ..wide, ..residual, ..silu, ..sigmoid, ..softplus, ..linear, ..rms, ..unit, ..tree, ..content_text, ..zeroed
+import ..wide, ..residual, ..silu, ..sigmoid, ..softplus, ..linear, ..rms, ..unit, ..tree, ..content_text, ..zeroed, ..valid_counts, ..gather_tail, ..write_kv!
 import ..trunk!, ..head, ..with_ctx, ..states, ..model_weights, ..embedding, ..chat_prompt, ..prompt_cache_prefix, ..reply_channels, ..register_family!
 
 # What the model reads of a checkpoint's config, under the names its code
@@ -142,16 +142,14 @@ function attention!(state, w, cfg, x, positions)
     v = @rearrange(linear(w.v_proj.weight, x), "(d h) t b -> d h t b"; d = Dh)
 
     (; K, V) = state
-    for b in axes(positions, 2)
-        K[:, :, positions[:, b], b:b] = k[:, :, :, b:b]
-        V[:, :, positions[:, b], b:b] = v[:, :, :, b:b]
-    end
+    write_kv!(K, k, positions)
+    write_kv!(V, v, positions)
 
     # The scores read the queries in the cache's type, as the rule has a
     # product's operands. The output's product reads the softmax as it is: p
     # rounded would be another model, its division no longer the product's.
     scores = @einsum(K, eltype(K).(q), "d h c b, d (g h) t b -> c g h t b") ./ sqrt(Float32(Dh))
-    seen = axes(K, 3) .<= @rearrange(positions, "t b -> 1 1 1 t b")
+    seen = axes(K, 3) .<= @rearrange(max.(positions, one(eltype(positions))), "t b -> 1 1 1 t b")
     scores = ifelse.(seen, scores, typemin(eltype(scores)))
     p = exp.(scores .- @reduce(maximum, scores, "c g h t b -> 1 g h t b"))
     p = p ./ @reduce(sum, p, "c g h t b -> 1 g h t b")
@@ -184,14 +182,16 @@ end
 # the last convK inputs, the newest last, and is left holding the last of
 # these, as `S` is left as the delta rule leaves it. Each value head reads the
 # key head it shares with HvL ÷ HkL - 1 others.
-function deltanet!(state, w, cfg, x)
+function deltanet!(state, w, cfg, x, positions)
     (; DkL, HkL, DvL, HvL, convK, eps) = cfg
     T = size(x, 2)
+    valid = @rearrange(positions .> 0, "t b -> 1 t b")
     inputs = hcat(state.conv, linear(w.in_proj_qkv.weight, x))
     windows = stack((inputs[:, j+1:j+T, :] for j in 1:convK); dims = 2)
     kernel = @rearrange(w.conv1d.weight, "k 1 n -> n k")
-    y = silu.(@einsum(kernel, windows, "n k, n k t b -> n t b"))
-    state.conv .= inputs[:, end-convK+1:end, :]
+    y_raw = silu.(@einsum(kernel, windows, "n k, n k t b -> n t b"))
+    y = ifelse.(valid, y_raw, zero(eltype(y_raw)))
+    state.conv .= gather_tail(inputs, valid_counts(positions), convK)
 
     nq = DkL * HkL
     r = HvL ÷ HkL
@@ -203,8 +203,11 @@ function deltanet!(state, w, cfg, x)
 
     a = linear(w.in_proj_a.weight, x)
     b = linear(w.in_proj_b.weight, x)
-    decay = exp.(.-exp.(w.A_log) .* softplus.(a .+ w.dt_bias))
-    o, S = delta_rule(state.S, q, k, v, decay, sigmoid.(b))
+    decay_raw = exp.(.-exp.(w.A_log) .* softplus.(a .+ w.dt_bias))
+    decay = ifelse.(valid, decay_raw, one(eltype(decay_raw)))
+    β_raw = sigmoid.(b)
+    β = ifelse.(valid, β_raw, zero(eltype(β_raw)))
+    o, S = delta_rule(state.S, q, k, v, decay, β)
     state.S .= S
 
     z = @rearrange(linear(w.in_proj_z.weight, x), "(d h) t b -> d h t b"; d = DvL)
@@ -223,7 +226,7 @@ function trunk!(w, cfg::Config, states, tokens, positions)
         if cfg.layer_types[i] == "full_attention"
             h = attention!(states[i], layer.self_attn, cfg, xn, positions)
         else
-            h = deltanet!(states[i], layer.linear_attn, cfg, xn)
+            h = deltanet!(states[i], layer.linear_attn, cfg, xn, positions)
         end
         x = residual(x, h)
         x = residual(x, mlp(layer.mlp, rmsnorm(x, layer.post_attention_layernorm.weight, cfg.eps)))

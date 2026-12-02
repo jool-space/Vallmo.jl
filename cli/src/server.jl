@@ -327,17 +327,41 @@ function serve(args::AbstractVector{<:AbstractString})
     @info "model loaded" seconds = round(t; digits = 1)
 
     # Warm before listening: each call shape the engine makes is a program
-    # its backend prepares the first time it is called, so a prompt of one
-    # chunk of each size and a decode step prepare every one of them here,
-    # not on the first request.
+    # its backend prepares the first time it is called, so each chunk size in
+    # `model.chunks` plus `(1, 1)` decode prepares here, not on the first
+    # request (keeping every warmup call within `cfg.ctx`).
     @info "preparing the programs (prefill chunks of $(join(model.chunks, ", ")), decode)…"
     t = @elapsed Base.invokelatest() do
         s = Vallmo.states(model, 1)
-        next = Vallmo.prefill!(model, s, fill(Int32(5), sum(model.chunks)))
-        Vallmo.decode!((_, _) -> nothing, model, s, [next], [sum(model.chunks)]; max_new = 2, eos = Int32(0))
+        big = filter(>(1), collect(model.chunks))
+        for c in big
+            Vallmo.zero_states!(model, s)
+            Vallmo.prefill!(model, s, fill(Int32(5), c); chunks = (c, 1))
+        end
+        Vallmo.zero_states!(model, s)
+        next = Vallmo.prefill!(model, s, Int32[5]; chunks = (1,))
+        if cfg.ctx >= 2
+            Vallmo.decode!((_, _) -> nothing, model, s, [next], [1]; max_new = 2, eos = Int32(0))
+        end
         Vallmo.synchronize(model.backend, s)
+        if Vallmo.pads_prefill(model.backend) && !isempty(big)
+            T_min = last(big)
+            Vallmo.zero_states!(model, s)
+            Vallmo.synchronize(model.backend, s)
+            t_big = @elapsed begin
+                Vallmo.prefill!(model, s, fill(Int32(5), T_min); chunks = (T_min, 1))
+                Vallmo.synchronize(model.backend, s)
+            end
+            Vallmo.zero_states!(model, s)
+            Vallmo.synchronize(model.backend, s)
+            t_one = @elapsed begin
+                Vallmo.prefill!(model, s, Int32[5]; chunks = (1,))
+                Vallmo.synchronize(model.backend, s)
+            end
+            model.pad_cutoff[] = clamp(floor(Int, t_big / max(t_one, 1e-6)), 1, T_min - 1)
+        end
     end
-    @info "programs ready" seconds = round(t; digits = 1)
+    @info "programs ready" seconds = round(t; digits = 1) pad_cutoff = model.pad_cutoff[]
 
     jobs = Channel{Job}(16)
     st = (; tok, jobs, model.config, cfg.ctx, cfg.max_new, counter = Ref(0),
