@@ -11,7 +11,7 @@
 module Llama
 
 using Einops
-import ..wide, ..residual, ..silu, ..linear, ..rms, ..tree, ..content_text
+import ..wide, ..residual, ..silu, ..linear, ..rms, ..tree, ..content_text, ..zeroed
 import ..trunk!, ..head, ..with_ctx, ..states, ..model_weights, ..embedding, ..chat_prompt, ..register_family!
 
 Base.@kwdef struct Config
@@ -72,10 +72,10 @@ end
 
 embedding(w, ::Config) = w.embed_tokens.weight
 
-function states(cfg::Config, B, like::AbstractArray)
+function states(cfg::Config, B, like::AbstractArray; alloc = (_, T, dims...) -> zeroed(like, T, dims...))
     (; L, Dh, Hkv, Ctx) = cfg
-    zeroed(dims...) = fill!(similar(like, eltype(like), dims), zero(eltype(like)))
-    Tuple((K = zeroed(Dh, Hkv, Ctx, B), V = zeroed(Dh, Hkv, Ctx, B)) for _ in 1:L)
+    T = eltype(like)
+    Tuple((K = alloc(l, T, Dh, Hkv, Ctx, B), V = alloc(l, T, Dh, Hkv, Ctx, B)) for l in 1:L)
 end
 
 rmsnorm(x, w, eps) = eltype(x).(rms(x, eps) .* wide(w))

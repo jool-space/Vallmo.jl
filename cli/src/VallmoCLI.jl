@@ -27,8 +27,8 @@ vallmo — Qwen3.5 and Inkling 2 on the jool stack: server and chat client
       (/fade, /theme, /url, /model, /maxtokens, /clear) with live preview.
 
   vallmo serve [--model HF_MODEL_DIR|model.gguf] [--backend tempest]
-               [--tokenizer tokenizer.json] [--host 127.0.0.1] [--port 8080]
-               [--ctx 4096] [--max-new 2048]
+               [--devices 0,1,2] [--tokenizer tokenizer.json]
+               [--host 127.0.0.1] [--port 8080] [--ctx 4096] [--max-new 2048]
       /v1/chat/completions over the model as --backend compiles it
       (tempest, reactant, eager on CUDA, cpu), with prefix caching.
 
