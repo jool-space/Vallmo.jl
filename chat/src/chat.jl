@@ -337,7 +337,9 @@ function _vc_submit!(m::PoppyChatModel)
     m.pane.following = true
     m.cancel = CancelToken()
     history = vcat(Dict("role" => "system", "content" => m.system_prompt),
-                   [Dict("role" => String(r), "content" => c) for (r, c) in m.messages])
+                   [Dict("role" => String(r),
+                         "content" => r === :assistant ? _vc_strip_think(c) : c)
+                    for (r, c) in m.messages])
     req = Dict{String,Any}("model" => m.model_id, "messages" => history,
                            "stream" => true,
                            "enable_thinking" => m.think_enabled)
@@ -410,9 +412,35 @@ function _sse_feed!(f, dec::SSEDecoder, blob::AbstractString)
     return
 end
 
+# Map one OpenAI `choice.delta` dict to Poppy text deltas: `reasoning_content`
+# (or `reasoning`) streams inside synthetic `<think>…</think>` markers so both
+# inline-`<think>` servers and channel-split servers (vallmo serve, vLLM, etc.)
+# render identically through `_vc_segments`.
+function _vc_emit_delta!(emit, d::AbstractDict, in_reasoning::Ref{Bool})
+    r = get(d, "reasoning_content", nothing)
+    r === nothing && (r = get(d, "reasoning", nothing))
+    if r isa AbstractString && !isempty(r)
+        if !in_reasoning[]
+            emit("<think>")
+            in_reasoning[] = true
+        end
+        emit(String(r))
+    end
+    s = get(d, "content", nothing)
+    if s isa AbstractString && !isempty(s)
+        if in_reasoning[]
+            emit("</think>\n")
+            in_reasoning[] = false
+        end
+        emit(String(s))
+    end
+    return
+end
+
 function _vc_stream(url::String, body::String, ch::Channel, tok::CancelToken)
     try
         # retry=false: a retried POST would double-submit the generation
+        in_reasoning = Ref(false)
         HTTP.open("POST", url, ["Content-Type" => "application/json"];
                   retry=false) do io
             write(io, body)
@@ -462,9 +490,7 @@ function _vc_stream(url::String, body::String, ch::Channel, tok::CancelToken)
                         for c in get(obj, "choices", ())
                             d = get(c, "delta", nothing)
                             d isa AbstractDict || continue
-                            s = get(d, "content", nothing)
-                            s isa AbstractString && !isempty(s) &&
-                                put!(ch, (:delta, String(s)))
+                            _vc_emit_delta!(txt -> put!(ch, (:delta, txt)), d, in_reasoning)
                         end
                     end
                 end
@@ -472,6 +498,7 @@ function _vc_stream(url::String, body::String, ch::Channel, tok::CancelToken)
                 alive[] = false           # normal end: watcher stands down
             end
         end
+        in_reasoning[] && put!(ch, (:delta, "</think>"))
         put!(ch, (:done, nothing))
     catch err
         # The watcher's socket close surfaces here as a read/stream error;
@@ -544,6 +571,11 @@ function _vc_segments(s::AbstractString)
         rest = lstrip(rest[nextind(rest, last(j)):end])
     end
 end
+
+# Strip `<think>…</think>` blocks before resending assistant history so chat
+# templates never receive synthetic think tags inside `content`.
+_vc_strip_think(s::AbstractString) =
+    join(seg for (seg, kind) in _vc_segments(s) if kind === :plain)
 
 # Greedy word wrap of one paragraph (no newlines) to `w` columns.
 function _vc_wrap(par::AbstractString, w::Int)

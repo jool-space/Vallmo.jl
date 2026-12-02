@@ -398,9 +398,14 @@ const EFFORTS = Dict("none" => 0.0, "minimal" => 0.1, "low" => 0.2, "medium" => 
 reply_channels(::Config) = (start = :none,
     markers = ("<|content_thinking|>" => :reasoning, "<|content_text|>" => :content, "<|end_message|>" => :none))
 
-function chat_prompt(::Config, messages; reasoning_effort = nothing, _...)
-    effort = reasoning_effort === nothing ? 0.9 :
-             reasoning_effort isa AbstractString ? EFFORTS[strip(reasoning_effort)] : Float64(reasoning_effort)
+function chat_prompt(::Config, messages; reasoning_effort = nothing, enable_thinking = nothing, _...)
+    effort = if reasoning_effort !== nothing
+        reasoning_effort isa AbstractString ? EFFORTS[strip(reasoning_effort)] : Float64(reasoning_effort)
+    elseif enable_thinking === false
+        0.0
+    else
+        0.9
+    end
     0 <= effort <= 0.99 || throw(ArgumentError("reasoning_effort must be in [0, 0.99], not $effort"))
     effort_line = "<|message_system|><|content_text|>Thinking effort level: $(effort == 0 ? "0" : effort)<|end_message|>"
     io = IOBuffer()

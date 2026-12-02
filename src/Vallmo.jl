@@ -12,7 +12,7 @@ public safetensors, GGUF, open_checkpoint, config
 # The model corpus, as plain array code.
 include("chat.jl")
 include("model.jl")
-public forward!, loss, chat_prompt, reply_channels
+public forward!, loss, chat_prompt, prompt_cache_prefix, reply_channels
 
 # Generation on the model, run by a backend: eager here, Tempest and Reactant
 # as package extensions (ext/).

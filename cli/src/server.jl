@@ -18,6 +18,7 @@ import Bop
 
 struct Job
     ids     :: Vector{Int32}   # 1-based
+    snap_at :: Int             # reusable prefix length (<= length(ids))
     max_new :: Int
     out     :: Channel{Any}    # (:delta, str)… then (:done, meta) | (:error, msg)
 end
@@ -32,37 +33,58 @@ empty_states!(model, s) = Vallmo.zero_states!(model, s)
 # The reply is read into its family's channels (`Vallmo.reply_channels`):
 # a marker token switches the channel, and each channel streams its own text.
 function serve_worker(model, tok, jobs)
-    # Prefix cache, one conversation slot: `snap` holds the states right after
-    # prefilling `cached` (think blocks are stripped from history by the
-    # template, so the generated sequence is never a prefix of the next
-    # prompt; the prompt is). A request whose ids strictly extend `cached`
-    # starts from `snap` and prefills only the rest; any other starts empty.
+    # Prefix cache over the two existing state slots (`states` and `snap`):
+    #   - `states` keeps the post-decode state (`cached_full = [ids; gen[1:end-1]]`)
+    #     when a turn finishes cleanly, so follow-up turns whose prompt extends
+    #     the generated reply (e.g. Llama, or Inkling-2 with thinking off / kept)
+    #     skip re-prefilling the previous assistant message with zero state copy.
+    #   - `snap` keeps the reusable pre-decode prompt prefix (`cached_prompt =
+    #     ids[1:snap_at]`, stopping before any ephemeral empty-think suffix), so
+    #     turns where think blocks were stripped still reuse the prior prompt.
     states, snap = Vallmo.states(model, 1), Vallmo.states(model, 1)
-    cached = Int32[]
+    cached_full = Int32[]
+    cached_prompt = Int32[]
     eos = model.config.eos
     channels = Vallmo.reply_channels(model.config)
     marker = Dict(Int32(only(Bop.encode(tok, text).ids) + 1) => channel for (text, channel) in channels.markers)
     for job in jobs
         try
             ids = job.ids
-            Tc = length(cached)
-            if 0 < Tc < length(ids) && Base.view(ids, 1:Tc) == cached   # Base.: Tachikoma claims `view`
+            Tf, Tp = length(cached_full), length(cached_prompt)
+            Tc = if 0 < Tf < length(ids) && Base.view(ids, 1:Tf) == cached_full   # Base.: Tachikoma claims `view`
+                Tf
+            elseif 0 < Tp < length(ids) && Base.view(ids, 1:Tp) == cached_prompt
                 copy_states!(model, states, snap)
+                Tp
             else
                 empty_states!(model, states)
-                Tc = 0
+                0
             end
-            cached = Int32[]        # invalid until the new snapshot lands
+            cached_full = Int32[]   # `states` is about to advance
             t0 = time()
-            next = Vallmo.prefill!(model, states, ids[Tc+1:end]; from = Tc)
+            if job.snap_at < length(ids)
+                if Tc < job.snap_at
+                    Vallmo.prefill!(model, states, ids[Tc+1:job.snap_at]; from = Tc)
+                    cached_prompt = Int32[]
+                    copy_states!(model, snap, states)
+                    cached_prompt = ids[1:job.snap_at]
+                    next = Vallmo.prefill!(model, states, ids[job.snap_at+1:end]; from = job.snap_at)
+                else
+                    next = Vallmo.prefill!(model, states, ids[Tc+1:end]; from = Tc)
+                end
+            else
+                next = Vallmo.prefill!(model, states, ids[Tc+1:end]; from = Tc)
+                cached_prompt = Int32[]
+                copy_states!(model, snap, states)
+                cached_prompt = ids
+            end
             prefill_s = time() - t0
-            copy_states!(model, snap, states)
-            cached = ids
             Tc > 0 && @info "prefix cache: reused $Tc tokens, prefilled $(length(ids) - Tc)"
 
             said = Dict(:reasoning => Int32[], :content => Int32[])
             sent = Dict(:reasoning => "", :content => "")
             channel, made, hit_eos = channels.start, 0, false
+            gen = Int32[]
             emit! = function (channel)
                 full = Bop.decode(tok, said[channel] .- 1)
                 # Byte-level BPE token boundaries can split a codepoint:
@@ -81,6 +103,7 @@ function serve_worker(model, tok, jobs)
             end
             t1 = time()
             Vallmo.decode!(model, states, [next], [length(ids)]; max_new = job.max_new, eos) do _, t
+                push!(gen, t)
                 t == eos && (hit_eos = true; return)
                 made += 1
                 if haskey(marker, t)
@@ -91,6 +114,7 @@ function serve_worker(model, tok, jobs)
                 end
             end
             decode_s = time() - t1
+            cached_full = isempty(gen) ? ids : vcat(ids, Base.view(gen, 1:length(gen)-1))
             foreach(emit!, keys(said))                # flush a withheld tail
             put!(job.out, (:done, (;
                 finish = hit_eos ? "stop" : "length",
@@ -107,7 +131,7 @@ function serve_worker(model, tok, jobs)
                 catch
                 end
             end
-            cached = Int32[]                       # `states` may be half written
+            cached_full = Int32[]                 # `states` may be half written; `snap` stays valid
         finally
             close(job.out)
         end
@@ -141,6 +165,13 @@ function handle_chat(http, st)
                                 (Symbol(k) => v for (k, v) in body if k != "messages")...)
     ids = Int32.(Bop.encode(st.tok, prompt).ids .+ 1)     # 0-based → 1-based
     T = length(ids)
+    cache_prefix = Vallmo.prompt_cache_prefix(st.config, prompt)
+    snap_at = if length(cache_prefix) < length(prompt)
+        pids = Int32.(Bop.encode(st.tok, cache_prefix).ids .+ 1)
+        length(pids) < T && Base.view(ids, 1:length(pids)) == pids ? length(pids) : T
+    else
+        T
+    end
     room = st.ctx - T - 1
     room >= 1 || return respond_json(http, 400,
         (; error = (; message = "prompt is $T tokens; context is $(st.ctx)")))
@@ -149,7 +180,7 @@ function handle_chat(http, st)
                     1, min(st.max_new, room))
 
     out = Channel{Any}(64)
-    put!(st.jobs, Job(ids, max_new, out))
+    put!(st.jobs, Job(ids, snap_at, max_new, out))
     id = "chatcmpl-" * string(st.counter[] += 1)
     created = round(Int, time())
 
