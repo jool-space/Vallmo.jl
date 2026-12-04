@@ -74,19 +74,23 @@ end
 # Write x (Dh, Hkv, T, B) into cache (Dh, Hkv, L, B) at 1-based `positions` (T, B).
 # Padded entries (`positions == 0`) — and, on a ring shorter than T, entries
 # older than the last L valid positions — scatter idempotently to the last
-# valid slot (or slot 1 with its existing value when a sequence has no valid
-# tokens), keeping O(T) write traffic, exact length L, and zero write races.
+# valid slot; when a sequence has no valid tokens, its fallback reads back the
+# written slot (slot 1), leaving the cache unchanged and matching a masked
+# write at the fold's own key.
 function write_kv!(cache, x, positions; ring::Bool = false)
     Dh, Hkv, L, B = size(cache)
     T = size(x, 3)
     P = eltype(positions)
     xc = eltype(cache) === eltype(x) ? x : eltype(cache).(x)
     slot_of(p) = ring ? (mod.(p .- one(P), P(L)) .+ one(P)) : p
+    offset = 0:L:((B - 1) * L)
     if T == 1
         p_last = vec(positions)
         has_valid = p_last .> 0
         slot_last = ifelse.(has_valid, slot_of(p_last), one(P))
-        x_fb = ifelse.(reshape(has_valid, 1, 1, 1, B), xc, cache[:, :, 1:1, :])
+        lin = slot_last .+ offset
+        fb = reshape(reshape(cache, Dh, Hkv, L * B)[:, :, lin], Dh, Hkv, 1, B)
+        x_fb = ifelse.(reshape(has_valid, 1, 1, 1, B), xc, fb)
         for b in axes(positions, 2)
             cache[:, :, slot_last[b:b], b:b] = x_fb[:, :, :, b:b]
         end
@@ -101,11 +105,13 @@ function write_kv!(cache, x, positions; ring::Bool = false)
     s = Dh * Hkv
     lin_x = reshape(1:s, Dh, Hkv, 1, 1) .+ reshape((t_last .- 1) .* s .+ (0:B-1) .* (s * T), 1, 1, 1, B)
     x_last = reshape(vec(xc)[vec(lin_x)], Dh, Hkv, 1, B)
-    x_fb = ifelse.(reshape(has_valid, 1, 1, 1, B), x_last, cache[:, :, 1:1, :])
 
     keep = ring ? ((positions .> 0) .& (positions .> reshape(p_last .- P(L), 1, B))) : (positions .> 0)
     slots = ifelse.(keep, slot_of(positions), reshape(slot_last, 1, B))
-    vals = ifelse.(reshape(keep, 1, 1, T, B), xc, x_fb)
+    x_new = ifelse.(reshape(keep, 1, 1, T, B), xc, x_last)
+    lin = vec(slots .+ reshape(offset, 1, B))
+    fb = reshape(reshape(cache, Dh, Hkv, L * B)[:, :, lin], Dh, Hkv, T, B)
+    vals = ifelse.(reshape(has_valid, 1, 1, 1, B), x_new, fb)
 
     for b in axes(positions, 2)
         cache[:, :, slots[:, b], b:b] = vals[:, :, :, b:b]
