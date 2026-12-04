@@ -6,11 +6,11 @@
 #   config     an `Inkling2.Config`, `config(cj; Ctx)` (checkpoint.jl)
 #   states     one per layer application, in the order they run (the
 #              prelude's, each pass's through the core, the coda's), each of
-#              B sequences: (K, V) each (Dh, Hkv, L, B), rings of L
-#              positions, Ctx for full attention and the window for a
-#              sliding window's (`ring`); and the short convolutions' last
-#              convK - 1 inputs of keys, values, the attention's output and
-#              the MoE's output, (n, convK - 1, B)
+#              B sequences: (K, V) each (Dh, Hkv, L, B), a linear cache of
+#              Ctx slots for full attention (slot p holds position p) and a
+#              ring of `min(window, Ctx)` slots for sliding-window layers; and
+#              the short convolutions' last convK - 1 inputs of keys, values,
+#              the attention's output and the MoE's output, (n, convK - 1, B)
 #
 # The layers are a prelude, a core run `passes` times with shared weights, and
 # a coda. Every pass starts from the prelude's output; each pass after the
@@ -27,7 +27,7 @@
 module Inkling2
 
 using Einops
-import ..wide, ..sigmoid, ..softcap, ..linear, ..linear32, ..rms, ..topk, ..gather_rows, ..tree, ..Tree, ..stored, ..content_text, ..zeroed, ..valid_counts, ..gather_tail, ..write_kv!
+import ..wide, ..sigmoid, ..softcap, ..linear, ..linear32, ..rms, ..topk, ..gather_rows, ..tree, ..Tree, ..stored, ..content_text, ..zeroed, ..valid_counts, ..gather_tail, ..write_kv!, ..logsumexp
 import ..trunk!, ..head, ..with_ctx, ..states, ..model_weights, ..embedding, ..chat_prompt, ..reply_channels, ..register_family!
 
 # A config is constants, every field a number or a tuple of them: a compiler
@@ -108,8 +108,8 @@ core_layers(cfg) = cfg.core[1]:cfg.core[2]
 applications(cfg) = (core = core_layers(cfg);
     vcat(1:first(core)-1, repeat(core, cfg.passes), last(core)+1:length(cfg.sliding)))
 
-# A layer's cache is a ring: position p is at slot mod(p - 1, L) + 1. A
-# sliding window's holds the window, which is all its queries read.
+# Cache length: Ctx for full attention (linear cache, slot p holds position p)
+# and `min(window, Ctx)` for a sliding window's ring (slot mod(p - 1, L) + 1).
 ring(cfg, sliding) = sliding ? min(cfg.window, cfg.Ctx) : cfg.Ctx
 
 function states(cfg::Config, B, like::AbstractArray; alloc = (_, T, dims...) -> zeroed(like, T, dims...))
@@ -217,10 +217,20 @@ function attention!(state, w, cfg, xq, xk, xv, positions, sliding)
     v = T.(rms(@rearrange(v, "(d h) t b -> d h t b"; d = Dh), cfg.eps))
 
     (; K, V) = state
-    keys, values = cat(K, k; dims = 3), cat(V, v; dims = 3)
-    distance = vcat(back(K, positions), @rearrange(positions, "t b -> 1 t b") .- @rearrange(positions, "s b -> s 1 b"))
-    write!(K, k, positions)
-    write!(V, v, positions)
+    if sliding
+        keys, values = cat(K, k; dims = 3), cat(V, v; dims = 3)
+        distance = vcat(back(K, positions), @rearrange(positions, "t b -> 1 t b") .- @rearrange(positions, "s b -> s 1 b"))
+        write!(K, k, positions)
+        write!(V, v, positions)
+    else
+        # Full attention uses a linear write-first cache (slot p holds position
+        # p) so `seen` compares `axes(K, 3) .<= positions` directly and Tempest's
+        # observed-mask analysis skips KV tiles past `positions`.
+        write_kv!(K, k, positions; ring = false)
+        write_kv!(V, v, positions; ring = false)
+        keys, values = K, V
+        distance = @rearrange(positions, "t b -> 1 t b") .- axes(K, 3)
+    end
 
     extent = size(w.rel_logits_proj.proj, 1)
     profiles = w.rel_logits_proj.proj[clamp.(distance, 0, extent - 1) .+ 1, :]
@@ -230,13 +240,20 @@ function attention!(state, w, cfg, xq, xk, xv, positions, sliding)
     scores = @einsum(keys, T.(q), "d h c b, d (g h) t b -> c g h t b") ./ sqrt(Float32(Dh)) .+ bias
     # A key is seen from no further back than the window, and is a position
     # (at least 1): a slot no call has written holds none.
-    seen = 0 .<= distance .< min.(sliding ? cfg.window : typemax(Int), @rearrange(positions, "t b -> 1 t b"))
-    scores = ifelse.(@rearrange(seen, "c t b -> c 1 1 t b"), scores, typemin(eltype(scores)))
-    sink = @rearrange(wide(linear(w.attn_sink_proj.weight, xq)), "(g h) t b -> 1 g h t b"; h = Hkv)
-    top = max.(@reduce(maximum, scores, "c g h t b -> 1 g h t b"), sink)
-    p = exp.(scores .- top)
-    p = p ./ (@reduce(sum, p, "c g h t b -> 1 g h t b") .+ exp.(sink .- top))
-    o = @einsum(values, p, "d h c b, c g h t b -> d (g h) t b")
+    seen = sliding ? @rearrange(0 .<= distance .< min.(cfg.window, @rearrange(positions, "t b -> 1 t b")), "c t b -> c 1 1 t b") :
+        axes(K, 3) .<= @rearrange(positions, "t b -> 1 1 1 t b")
+    scores = ifelse.(seen, scores, typemin(eltype(scores)))
+    lse = logsumexp(scores; dims = 1)
+    o = @einsum(values, exp.(scores .- lse), "d h c b, c g h t b -> d (g h) t b")
+    sink = @rearrange(wide(linear(w.attn_sink_proj.weight, xq)), "h t b -> 1 h t b")
+    # Sink gate: Z / (Z + exp(sink - m)) = sigmoid(lse - sink), written stably
+    # with exp(-|x|) so it neither overflows nor NaNs even at lse == -Inf.
+    # For padded queries (`positions == 0`) `scores` are all -Inf and `o` is NaN,
+    # so mask after multiplying by `scale`.
+    x = @rearrange(lse, "1 g h t b -> 1 (g h) t b") .- sink
+    ex = exp.(.-abs.(x))
+    scale = ifelse.(x .>= zero(eltype(x)), one(eltype(x)), ex) ./ (one(eltype(x)) .+ ex)
+    o = ifelse.(@rearrange(positions .> 0, "t b -> 1 1 t b"), o .* scale, zero(eltype(o)))
 
     gate = sigmoid.(linear(w.gate_attn.weight, xq))
     linear(w.wo_ud.weight, T.(@rearrange(o, "d h t b -> (d h) t b") .* gate))
