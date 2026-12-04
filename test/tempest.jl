@@ -173,7 +173,8 @@ end
         if !(c.cfg isa Vallmo.Inkling2.Config) || nT > 1
             @test d.donated == d.total && d.staged == 0
         else
-            @test d.donated > 0
+            @test d.donated == 8
+            @test_broken d.donated == d.total
         end
     end
 end
