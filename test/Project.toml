@@ -10,3 +10,6 @@ Vallmo = "d7e4f3a4-021c-470a-a969-608a99edde6c"
 
 [sources]
 Tempest = {url = "https://github.com/jool-space/Tempest.jl", rev = "main"}
+
+[compat]
+Statistics = "1.11"
