@@ -150,15 +150,7 @@ end
         pos = repeat(Int32.(1:nT), 1, B)
         d = kv_donation(compiled, s, tok, pos)
         @test d.donated + d.staged == d.total
-        # Write-first models (Llama, Qwen3.5), full-attention Inkling-2 layers, and
-        # multi-token prefill donate every K/V cache; read-first sliding-window
-        # Inkling-2 layers at T = 1 leave the fused half staged (awaiting ordering-cycle splitting).
-        if !(c.cfg isa Vallmo.Inkling2.Config) || nT > 1
-            @test d.donated == d.total && d.staged == 0
-        else
-            @test d.donated == 12
-            @test_broken d.donated == d.total
-        end
+        @test d.donated == d.total && d.staged == 0
     end
 end
 
