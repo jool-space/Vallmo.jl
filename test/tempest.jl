@@ -175,3 +175,70 @@ end
         @test gx[:, :, :, 2] == zeros(2, 2, nT)
     end
 end
+
+@testset "Tempest paged KV: $(c.name)" for c in CORPUS
+    two = c.prompts[[1, 3]]
+    eager = Vallmo.generate(corpus_model(c, Float32), two; max_new = 4, eos = NEVER_EOS, chunks = (4, 1))
+    compiled = corpus_model(c, Float32; backend = Vallmo.TempestBackend())
+
+    # End-to-end paged generation with shared pool + prefix cache matches dense eager
+    pool = Vallmo.KVPool(compiled; page_size = 4, num_pages = 32)
+    @test Vallmo.generate(compiled, two; max_new = 4, eos = NEVER_EOS, chunks = (4, 1), pool) == eager
+    @test all(==(0), pool.refcount)
+
+    # Padded prefill on paged KV matches unpadded eager
+    p = c.prompts[3]   # length 5 -> pads into (8, 1) when pad_cutoff = 1
+    eager_m = corpus_model(c, Float32)
+    tok_ref = Vallmo.prefill!(eager_m, Vallmo.states(eager_m, 1), p; chunks = (1,))
+    c_pad = Vallmo.Model(corpus_model(c, Float32).weights, c.cfg;
+                         backend = Vallmo.TempestBackend(), chunks = (8, 1), pad_cutoff = 1)
+    pool_pad = Vallmo.KVPool(c_pad; page_size = 4, num_pages = 16)
+    b_pad = Vallmo.PagedBatch(c_pad, pool_pad, 1)
+    @test Vallmo.prefill!(c_pad, b_pad, p) == tok_ref
+    Vallmo.release!(b_pad)
+
+    # Early-exit mask analysis (`st.bounded >= n_full`), online softmax, and
+    # in-place physical KV pool donation (`donated == total && staged == 0`)
+    n_full = c.cfg isa Vallmo.Llama.Config ? c.cfg.L :
+        c.cfg isa Vallmo.Qwen35.Config ? count(==("full_attention"), c.cfg.layer_types) :
+        count(l -> !c.cfg.sliding[l], Vallmo.Inkling2.applications(c.cfg))
+    pool_ids = Set(objectid(getfield(l, f)) for l in pool.layers if l !== nothing for f in (:K, :V))
+
+    for (nT, B) in ((1, 1), (4, 1), (1, 2))
+        batch = Vallmo.PagedBatch(compiled, pool, B)
+        tok = ones(Int32, nT, B)
+        pos = repeat(Int32.(1:nT), 1, B)
+        ps = Vallmo.prepare_step!(compiled, batch, pos)
+        prog = compile(Vallmo.forward!, compiled.weights, c.cfg, ps, tok, pos)
+        g = prog.executable.plan.graph
+        st = prog.executable.storage
+        inputs = filter(Tempest.Compiler.is_input, Tempest.Compiler.leaves((Vallmo.forward!, compiled.weights, c.cfg, ps, tok, pos)))
+        kv_args = Set(i for (i, x) in enumerate(inputs) if objectid(x) in pool_ids)
+        donated_kv = count(((_, a),) -> g.values[a].definition.argument in kv_args, st.donated)
+        staged_kv = count(((_, a),) -> g.values[a].definition.argument in kv_args, st.staged)
+        @test length(kv_args) == 2 * n_full
+        @test donated_kv == length(kv_args) && staged_kv == 0
+        if (nT, B) == (1, 1)
+            struct_st = Tempest.Compiler.structure(prog.executable.plan)
+            lines = split(sprint(Tempest.explain, prog), '\n')
+            @test count(l -> occursin("online softmax", l), lines) >= n_full
+            @test struct_st.bounded >= n_full
+        end
+        Vallmo.release!(batch)
+    end
+
+    # Idle sequence's physical pages and hybrid states remain bit-identical across paged steps
+    b1 = Vallmo.PagedBatch(compiled, pool, 1); Vallmo.prefill!(compiled, b1, c.prompts[1]; chunks = (1,), prefix_cache = false)
+    b2 = Vallmo.PagedBatch(compiled, pool, 1); Vallmo.prefill!(compiled, b2, c.prompts[3]; chunks = (1,), prefix_cache = false)
+    mixed = Vallmo.PagedBatch(compiled, [b1.seqs[1], b2.seqs[1]])
+    idle_before = snapshot_seq_pages(mixed.seqs[2])
+    pos_idle = Int32[length(c.prompts[1]) + 1 0]
+    tok_idle = Int32[1 1]
+    ps_idle = Vallmo.prepare_step!(compiled, mixed, pos_idle)
+    Vallmo.forward!(compiled, ps_idle, tok_idle, pos_idle)
+    Vallmo.commit_step!(compiled, mixed, tok_idle, pos_idle)
+    Vallmo.sync_seq_states!(compiled, mixed)
+    idle_after = snapshot_seq_pages(mixed.seqs[2])
+    @test all(a == b for (a, b) in zip(idle_after, idle_before))
+    Vallmo.release!(mixed)
+end

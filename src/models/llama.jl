@@ -11,8 +11,8 @@
 module Llama
 
 using Einops
-import ..wide, ..residual, ..silu, ..linear, ..rms, ..tree, ..content_text, ..zeroed, ..write_kv!
-import ..trunk!, ..head, ..with_ctx, ..states, ..model_weights, ..embedding, ..chat_prompt, ..register_family!
+import ..wide, ..residual, ..silu, ..linear, ..rms, ..tree, ..content_text, ..zeroed, ..write_kv!, ..write_paged_kv!, ..paged_attention, ..layer_states, ..paging
+import ..trunk!, ..head, ..with_ctx, ..states, ..kv_pool_layers, ..seq_states, ..model_weights, ..embedding, ..chat_prompt, ..register_family!
 
 Base.@kwdef struct Config
     D::Int
@@ -78,6 +78,15 @@ function states(cfg::Config, B, like::AbstractArray; alloc = (_, T, dims...) -> 
     Tuple((K = alloc(l, T, Dh, Hkv, Ctx, B), V = alloc(l, T, Dh, Hkv, Ctx, B)) for l in 1:L)
 end
 
+function kv_pool_layers(cfg::Config, like::AbstractArray; page_size::Int, num_pages::Int, alloc = (_, T, dims...) -> zeroed(like, T, dims...))
+    (; L, Dh, Hkv) = cfg
+    T = eltype(like)
+    Tuple((K = alloc(l, T, Dh, page_size * num_pages, Hkv), V = alloc(l, T, Dh, page_size * num_pages, Hkv)) for l in 1:L)
+end
+
+seq_states(cfg::Config, B, like::AbstractArray; alloc = (_, T, dims...) -> zeroed(like, T, dims...)) =
+    Tuple((;) for _ in 1:cfg.L)
+
 rmsnorm(x, w, eps) = eltype(x).(rms(x, eps) .* wide(w))
 
 function mlp(w, x)
@@ -113,35 +122,42 @@ function rope(x, positions, cfg)
     vcat(a .* c .- b .* s, b .* c .+ a .* s)
 end
 
-function attention!(state, w, cfg, x, positions)
+function attention!(state, w, cfg, x, positions, pg = nothing)
     (; Dh) = cfg
     q = rope(@rearrange(linear(w.q_proj.weight, x), "(d h) t b -> d h t b"; d = Dh), positions, cfg)
     k = rope(@rearrange(linear(w.k_proj.weight, x), "(d h) t b -> d h t b"; d = Dh), positions, cfg)
     v = @rearrange(linear(w.v_proj.weight, x), "(d h) t b -> d h t b"; d = Dh)
 
     (; K, V) = state
-    write_kv!(K, k, positions)
-    write_kv!(V, v, positions)
+    o = if pg === nothing
+        write_kv!(K, k, positions)
+        write_kv!(V, v, positions)
 
-    # Compare directly against the `positions` input so compilers recognize the
-    # runtime KV bound for early-exit sweeps; zero padded queries (`positions == 0`,
-    # inference-only — `loss` always passes `positions >= 1`) after `V * p`.
-    scores = @einsum(K, eltype(K).(q), "d h c b, d (g h) t b -> c g h t b") ./ sqrt(Float32(Dh))
-    seen = axes(K, 3) .<= @rearrange(positions, "t b -> 1 1 1 t b")
-    scores = ifelse.(seen, scores, typemin(eltype(scores)))
-    p = exp.(scores .- @reduce(maximum, scores, "c g h t b -> 1 g h t b"))
-    p = p ./ @reduce(sum, p, "c g h t b -> 1 g h t b")
-    o = @einsum(V, p, "d h c b, c g h t b -> d (g h) t b")
-    o = ifelse.(@rearrange(positions .> 0, "t b -> 1 1 t b"), o, zero(eltype(o)))
+        # Compare directly against the `positions` input so compilers recognize the
+        # runtime KV bound for early-exit sweeps; zero padded queries (`positions == 0`,
+        # inference-only — `loss` always passes `positions >= 1`) after `V * p`.
+        scores = @einsum(K, eltype(K).(q), "d h c b, d (g h) t b -> c g h t b") ./ sqrt(Float32(Dh))
+        seen = axes(K, 3) .<= @rearrange(positions, "t b -> 1 1 1 t b")
+        scores = ifelse.(seen, scores, typemin(eltype(scores)))
+        p = exp.(scores .- @reduce(maximum, scores, "c g h t b -> 1 g h t b"))
+        p = p ./ @reduce(sum, p, "c g h t b -> 1 g h t b")
+        o = @einsum(V, p, "d h c b, c g h t b -> d (g h) t b")
+        ifelse.(@rearrange(positions .> 0, "t b -> 1 1 t b"), o, zero(eltype(o)))
+    else
+        write_paged_kv!(K, k, pg.slots)
+        write_paged_kv!(V, v, pg.slots)
+        paged_attention(K, V, q, positions, pg.block_table, pg.page_size)
+    end
     linear(w.o_proj.weight, @rearrange(o, "d h t b -> (d h) t b"))
 end
 
 # ── the model ────────────────────────────────────────────────────────────────
 
 function trunk!(w, cfg::Config, states, tokens, positions)
+    layers, pg = layer_states(states), paging(states)
     x = w.embed_tokens.weight[:, tokens]
     for (i, layer) in enumerate(w.layers)
-        h = attention!(states[i], layer.self_attn, cfg, rmsnorm(x, layer.input_layernorm.weight, cfg.eps), positions)
+        h = attention!(layers[i], layer.self_attn, cfg, rmsnorm(x, layer.input_layernorm.weight, cfg.eps), positions, pg)
         x = residual(x, h)
         x = residual(x, mlp(layer.mlp, rmsnorm(x, layer.post_attention_layernorm.weight, cfg.eps)))
     end

@@ -21,5 +21,8 @@ Vallmo.synchronize(::ReactantBackend, x) = foreach(Reactant.synchronize, Vallmo.
 Vallmo.row_index(at::Reactant.TracedRArray, n) = mod1.(at, n)
 Vallmo.wide(x::Reactant.TracedRNumber{T}) where {T} =
     promote_type(T, Float32) === T ? x : Reactant.TracedUtils.TypeCast{promote_type(T, Float32)}()(x)
+# `vec(::TracedRArray)` returns a `Base.ReshapedArray`, which Reactant's
+# `getindex_general` / `setindex!` fails to classify as `TracedType`.
+Vallmo.flatten_idx(x::Reactant.TracedRArray) = identity.(vec(x))
 
 end

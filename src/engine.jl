@@ -113,11 +113,11 @@ struct Model{W, C, B <: Backend}
     backend::B
     chunks::Tuple{Vararg{Int}}
     pad_cutoff::Base.RefValue{Int}
-    programs::Dict{Tuple{Int, Int}, Any}
+    programs::Dict{Any, Any}
 end
 
 Model(weights, config; backend = Eager(), chunks = default_chunks(backend, config), pad_cutoff::Int = 7) =
-    Model(weights, config, backend, cap_chunks(chunks, config.Ctx), Ref(max(pad_cutoff, 1)), Dict{Tuple{Int, Int}, Any}())
+    Model(weights, config, backend, cap_chunks(chunks, config.Ctx), Ref(max(pad_cutoff, 1)), Dict{Any, Any}())
 
 """
     load(path; Ctx, backend = Eager(), chunks = default_chunks(backend, config))
@@ -219,6 +219,7 @@ function states(m::Model, B)
 end
 
 arrays(states) = Iterators.flatten(states)
+arrays(s::PagedStates) = Iterators.flatten((Iterators.flatten(s.layers), (s.block_table, s.slots)))
 
 function zero_states!(m::Model, s)
     for x in arrays(s)
@@ -248,6 +249,18 @@ function set!(m::Model, batch, b, one)
     batch
 end
 
+program_key(::Any, tokens) = size(tokens)
+function program_key(states::PagedStates, tokens)
+    total = 0
+    for l in states.layers
+        if hasproperty(l, :K) && ndims(l.K) == 3
+            total = size(l.K, 2)
+            break
+        end
+    end
+    (:paged, size(tokens, 1), size(tokens, 2), size(states.block_table, 1), total, states.page_size)
+end
+
 """
     forward!(model, states, tokens, positions)
 
@@ -255,7 +268,7 @@ end
 this shape. `tokens` and `positions` are (T, B), where the weights are.
 """
 function forward!(m::Model, states, tokens, positions)
-    f = get!(m.programs, size(tokens)) do
+    f = get!(m.programs, program_key(states, tokens)) do
         program(m.backend, forward!, m.weights, m.config, states, tokens, positions)
     end
     f(m.weights, m.config, states, tokens, positions)
@@ -321,14 +334,21 @@ function prefill!(m::Model, states, prompt; from = 0, chunks = m.chunks)
 end
 
 """
-    prefill(model, prompts; chunks = model.chunks) -> (states, tokens)
+    prefill(model, prompts; chunks = model.chunks, paged = false, pool = nothing,
+            page_size = 32, num_pages = nothing, prefix_cache = true) -> (states, tokens)
 
 The states of a batch, one sequence for each of `prompts` (vectors of 1-based
 token ids), after its prompt, and the token after each. Each prompt is
 prefilled alone, in chunks, into states of one sequence, then set into the
-batch's.
+batch's. When `paged = true` or a [`KVPool`](@ref) is passed via `pool`, returns
+a [`PagedBatch`](@ref) whose full-attention layers share physical KV pages
+without copying caches across sequences.
 """
-function prefill(m::Model, prompts; chunks = m.chunks)
+function prefill(m::Model, prompts; chunks = m.chunks, paged::Bool = false, pool = nothing,
+                 page_size::Int = 32, num_pages = nothing, prefix_cache::Bool = true)
+    if paged || pool !== nothing
+        return prefill_paged(m, prompts; chunks, pool, page_size, num_pages, prefix_cache)
+    end
     B, Ctx = length(prompts), m.config.Ctx
     all(p -> 1 <= length(p) <= Ctx, prompts) || throw(ArgumentError("each prompt must hold 1 to Ctx = $Ctx tokens"))
     batch = states(m, B)
@@ -380,16 +400,23 @@ function decode!(f, m::Model, states, next, fed; max_new, eos = m.config.eos)
 end
 
 """
-    generate([f,] model, prompts; max_new, eos = model.config.eos, chunks = model.chunks)
+    generate([f,] model, prompts; max_new, eos = model.config.eos, chunks = model.chunks,
+             paged = false, pool = nothing, page_size = 32, num_pages = nothing, prefix_cache = true)
 
 Greedy continuations of `prompts`, each a vector of 1-based token ids,
 decoded together as one batch ([`decode!`](@ref)): a vector of each
 sequence's new tokens, or, given `f`, `f(b, token)` called with each new
 token of sequence b as it is made.
 """
-function generate(f, m::Model, prompts; max_new, eos = m.config.eos, chunks = m.chunks)
-    batch, next = prefill(m, prompts; chunks)
-    decode!(f, m, batch, next, length.(prompts); max_new, eos)
+function generate(f, m::Model, prompts; max_new, eos = m.config.eos, chunks = m.chunks,
+                  paged::Bool = false, pool = nothing, page_size::Int = 32,
+                  num_pages = nothing, prefix_cache::Bool = true)
+    batch, next = prefill(m, prompts; chunks, paged, pool, page_size, num_pages, prefix_cache)
+    try
+        decode!(f, m, batch, next, length.(prompts); max_new, eos)
+    finally
+        batch isa PagedBatch && release!(batch)
+    end
     nothing
 end
 

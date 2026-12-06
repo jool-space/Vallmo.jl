@@ -32,53 +32,93 @@ empty_states!(model, s) = Vallmo.zero_states!(model, s)
 # withheld until its partner token lands.
 # The reply is read into its family's channels (`Vallmo.reply_channels`):
 # a marker token switches the channel, and each channel streams its own text.
-function serve_worker(model, tok, jobs)
-    # Prefix cache over the two existing state slots (`states` and `snap`):
-    #   - `states` keeps the post-decode state (`cached_full = [ids; gen[1:end-1]]`)
-    #     when a turn finishes cleanly, so follow-up turns whose prompt extends
-    #     the generated reply (e.g. Llama, or Inkling-2 with thinking off / kept)
-    #     skip re-prefilling the previous assistant message with zero state copy.
-    #   - `snap` keeps the reusable pre-decode prompt prefix (`cached_prompt =
-    #     ids[1:snap_at]`, stopping before any ephemeral empty-think suffix), so
-    #     turns where think blocks were stripped still reuse the prior prompt.
-    states, snap = Vallmo.states(model, 1), Vallmo.states(model, 1)
-    cached_full = Int32[]
-    cached_prompt = Int32[]
+function serve_worker(model, tok, jobs; pool = nothing)
     eos = model.config.eos
     channels = Vallmo.reply_channels(model.config)
     marker = Dict(Int32(only(Bop.encode(tok, text).ids) + 1) => channel for (text, channel) in channels.markers)
+
+    # Dense mode keeps two full-context state slots (`states` and `snap`);
+    # paged mode shares one `KVPool` with content-addressed full-page prefix
+    # caching across turns and conversations, plus lightweight `last_seq` and
+    # `snap_seq` handles (sharing full KV pages via refcounts).
+    dense = pool === nothing
+    states = dense ? Vallmo.states(model, 1) : nothing
+    snap = dense ? Vallmo.states(model, 1) : nothing
+    cached_full = Int32[]
+    cached_prompt = Int32[]
+    last_seq = nothing
+    snap_seq = nothing
+
+    try
     for job in jobs
+        batch = nothing
         try
             ids = job.ids
-            Tf, Tp = length(cached_full), length(cached_prompt)
-            Tc = if 0 < Tf < length(ids) && Base.view(ids, 1:Tf) == cached_full   # Base.: Tachikoma claims `view`
-                Tf
-            elseif 0 < Tp < length(ids) && Base.view(ids, 1:Tp) == cached_prompt
-                copy_states!(model, states, snap)
-                Tp
-            else
-                empty_states!(model, states)
-                0
-            end
-            cached_full = Int32[]   # `states` is about to advance
-            t0 = time()
-            if job.snap_at < length(ids)
-                if Tc < job.snap_at
-                    Vallmo.prefill!(model, states, ids[Tc+1:job.snap_at]; from = Tc)
-                    cached_prompt = Int32[]
-                    copy_states!(model, snap, states)
-                    cached_prompt = ids[1:job.snap_at]
-                    next = Vallmo.prefill!(model, states, ids[job.snap_at+1:end]; from = job.snap_at)
+            if dense
+                Tf, Tp = length(cached_full), length(cached_prompt)
+                Tc = if 0 < Tf < length(ids) && Base.view(ids, 1:Tf) == cached_full   # Base.: Tachikoma claims `view`
+                    Tf
+                elseif 0 < Tp < length(ids) && Base.view(ids, 1:Tp) == cached_prompt
+                    copy_states!(model, states, snap)
+                    Tp
+                else
+                    empty_states!(model, states)
+                    0
+                end
+                cached_full = Int32[]   # `states` is about to advance
+                t0 = time()
+                if job.snap_at < length(ids)
+                    if Tc < job.snap_at
+                        Vallmo.prefill!(model, states, ids[Tc+1:job.snap_at]; from = Tc)
+                        cached_prompt = Int32[]
+                        copy_states!(model, snap, states)
+                        cached_prompt = ids[1:job.snap_at]
+                        next = Vallmo.prefill!(model, states, ids[job.snap_at+1:end]; from = job.snap_at)
+                    else
+                        next = Vallmo.prefill!(model, states, ids[Tc+1:end]; from = Tc)
+                    end
                 else
                     next = Vallmo.prefill!(model, states, ids[Tc+1:end]; from = Tc)
+                    cached_prompt = Int32[]
+                    copy_states!(model, snap, states)
+                    cached_prompt = ids
                 end
+                prefill_s = time() - t0
             else
-                next = Vallmo.prefill!(model, states, ids[Tc+1:end]; from = Tc)
-                cached_prompt = Int32[]
-                copy_states!(model, snap, states)
-                cached_prompt = ids
+                Tf = (last_seq !== nothing && 0 < last_seq.len < length(ids) && Base.view(ids, 1:last_seq.len) == last_seq.tokens) ? last_seq.len : 0
+                Tp = (snap_seq !== nothing && 0 < snap_seq.len < length(ids) && Base.view(ids, 1:snap_seq.len) == snap_seq.tokens) ? snap_seq.len : 0
+                Tb = Vallmo.peek_prefix_length(pool, ids)
+                if Tf > 0 && Tf >= Tp && Tf >= Tb
+                    batch = Vallmo.PagedBatch(model, [last_seq])
+                    last_seq = nothing
+                    Tc = Tf
+                else
+                    last_seq === nothing || (Vallmo.release!(last_seq); last_seq = nothing)
+                    if Tp > 0 && Tp >= Tb
+                        batch = Vallmo.PagedBatch(model, [Vallmo.fork_sequence(model, snap_seq)])
+                        Tc = Tp
+                    else
+                        batch = Vallmo.PagedBatch(model, pool, 1)
+                        Tc = Vallmo.match_prefix!(model, batch.seqs[1], ids)
+                    end
+                end
+                t0 = time()
+                if job.snap_at < length(ids)
+                    if Tc < job.snap_at
+                        Vallmo.prefill!(model, batch, ids[Tc+1:job.snap_at]; from = Tc, prefix_cache = false)
+                        snap_seq === nothing || (Vallmo.release!(snap_seq); snap_seq = nothing)
+                        snap_seq = Vallmo.fork_sequence(model, batch.seqs[1])
+                        next = Vallmo.prefill!(model, batch, ids[job.snap_at+1:end]; from = job.snap_at, prefix_cache = false)
+                    else
+                        next = Vallmo.prefill!(model, batch, ids[Tc+1:end]; from = Tc, prefix_cache = false)
+                    end
+                else
+                    next = Vallmo.prefill!(model, batch, ids[Tc+1:end]; from = Tc, prefix_cache = false)
+                    snap_seq === nothing || (Vallmo.release!(snap_seq); snap_seq = nothing)
+                    snap_seq = Vallmo.fork_sequence(model, batch.seqs[1])
+                end
+                prefill_s = time() - t0
             end
-            prefill_s = time() - t0
             Tc > 0 && @info "prefix cache: reused $Tc tokens, prefilled $(length(ids) - Tc)"
 
             said = Dict(:reasoning => Int32[], :content => Int32[])
@@ -102,7 +142,8 @@ function serve_worker(model, tok, jobs)
                 end
             end
             t1 = time()
-            Vallmo.decode!(model, states, [next], [length(ids)]; max_new = job.max_new, eos) do _, t
+            target_states = dense ? states : batch
+            Vallmo.decode!(model, target_states, [next], [length(ids)]; max_new = job.max_new, eos) do _, t
                 push!(gen, t)
                 t == eos && (hit_eos = true; return)
                 made += 1
@@ -114,7 +155,13 @@ function serve_worker(model, tok, jobs)
                 end
             end
             decode_s = time() - t1
-            cached_full = isempty(gen) ? ids : vcat(ids, Base.view(gen, 1:length(gen)-1))
+            if dense
+                cached_full = isempty(gen) ? ids : vcat(ids, Base.view(gen, 1:length(gen)-1))
+            else
+                Vallmo.checkpoint_prefix!(model, batch.seqs[1])
+                last_seq = batch.seqs[1]
+                batch = nothing
+            end
             foreach(emit!, keys(said))                # flush a withheld tail
             put!(job.out, (:done, (;
                 finish = hit_eos ? "stop" : "length",
@@ -132,9 +179,14 @@ function serve_worker(model, tok, jobs)
                 end
             end
             cached_full = Int32[]                 # `states` may be half written; `snap` stays valid
+            batch === nothing || (Vallmo.release!(batch); batch = nothing)
         finally
             close(job.out)
         end
+    end
+    finally
+        last_seq === nothing || Vallmo.release!(last_seq)
+        snap_seq === nothing || Vallmo.release!(snap_seq)
     end
 end
 
@@ -283,17 +335,33 @@ function parse_args(args)
                "--host" => "127.0.0.1", "--port" => "8080",
                "--ctx" => "4096", "--max-new" => "2048",
                "--tokenizer" => "", "--backend" => "tempest",
-               "--devices" => "")
-    for i in 1:2:length(args)
-        haskey(cfg, args[i]) || error("unknown flag $(args[i]); knows $(join(sort(collect(keys(cfg))), ", "))")
-        i + 1 <= length(args) || error("$(args[i]) needs a value")
-        cfg[args[i]] = args[i+1]
+               "--devices" => "",
+               "--page-size" => "32", "--kv-pages" => "",
+               "--kv-snapshots" => "", "--snapshot-stride" => "")
+    paged = false
+    i = 1
+    while i <= length(args)
+        flag = args[i]
+        if flag == "--paged"
+            paged = true
+            i += 1
+        elseif haskey(cfg, flag)
+            i + 1 <= length(args) || error("$flag needs a value")
+            cfg[flag] = args[i+1]
+            i += 2
+        else
+            error("unknown flag $flag; knows --paged, $(join(sort(collect(keys(cfg))), ", "))")
+        end
     end
     devices = isempty(cfg["--devices"]) ? nothing : Tuple(parse.(Int, split(cfg["--devices"], ',')))
+    kv_pages = isempty(cfg["--kv-pages"]) ? nothing : parse(Int, cfg["--kv-pages"])
+    kv_snapshots = isempty(cfg["--kv-snapshots"]) ? nothing : parse(Int, cfg["--kv-snapshots"])
+    snapshot_stride = isempty(cfg["--snapshot-stride"]) ? nothing : parse(Int, cfg["--snapshot-stride"])
     return (; model_path = abspath(expanduser(cfg["--model"])), host = cfg["--host"],
         port = parse(Int, cfg["--port"]), ctx = parse(Int, cfg["--ctx"]),
         max_new = parse(Int, cfg["--max-new"]), backend = cfg["--backend"],
-        devices,
+        devices, paged, page_size = parse(Int, cfg["--page-size"]), kv_pages,
+        kv_snapshots, snapshot_stride,
         tokenizer = isempty(cfg["--tokenizer"]) ? nothing :
                     abspath(expanduser(cfg["--tokenizer"])))
 end
@@ -314,7 +382,8 @@ end
     serve(args)
 
 Run the server; `args` are the CLI flags: `--model`, `--tokenizer`,
-`--backend`, `--host`, `--port`, `--ctx`, `--max-new`.
+`--backend`, `--host`, `--port`, `--ctx`, `--max-new`, `--paged`,
+`--page-size`, `--kv-pages`, `--kv-snapshots`, `--snapshot-stride`.
 """
 function serve(args::AbstractVector{<:AbstractString})
     cfg = parse_args(args)
@@ -322,9 +391,24 @@ function serve(args::AbstractVector{<:AbstractString})
     backend = load_backend(cfg.backend; devices = cfg.devices)
     @info "loading tokenizer…"
     tok = load_tokenizer(cfg.model_path, cfg.tokenizer)
-    @info "loading model…" cfg.model_path cfg.ctx
+    @info "loading model…" cfg.model_path cfg.ctx cfg.paged
     t = @elapsed model = Base.invokelatest(Vallmo.load, cfg.model_path; Ctx = cfg.ctx, backend)
     @info "model loaded" seconds = round(t; digits = 1)
+
+    pool = if cfg.paged
+        num_pages = something(cfg.kv_pages, max(4, 4 * cld(cfg.ctx, cfg.page_size)))
+        p = Base.invokelatest(() -> Vallmo.KVPool(model; page_size = cfg.page_size, num_pages,
+                                                  max_snapshots = cfg.kv_snapshots,
+                                                  snapshot_stride = cfg.snapshot_stride))
+        if p.hybrid
+            @info "allocated paged KV pool" page_size = p.page_size num_pages = p.capacity max_snapshots = p.max_snapshots snapshot_stride = p.snapshot_stride
+        else
+            @info "allocated paged KV pool" page_size = p.page_size num_pages = p.capacity
+        end
+        p
+    else
+        nothing
+    end
 
     # Warm before listening: each call shape the engine makes is a program
     # its backend prepares the first time it is called, so each chunk size in
@@ -332,33 +416,41 @@ function serve(args::AbstractVector{<:AbstractString})
     # request (keeping every warmup call within `cfg.ctx`).
     @info "preparing the programs (prefill chunks of $(join(model.chunks, ", ")), decode)…"
     t = @elapsed Base.invokelatest() do
-        s = Vallmo.states(model, 1)
+        s = pool === nothing ? Vallmo.states(model, 1) : Vallmo.PagedBatch(model, pool, 1)
+        reset_s!() = pool === nothing ? Vallmo.zero_states!(model, s) : Vallmo.reset!(model, s)
+        warm_prefill!(toks; chunks) = pool === nothing ?
+            Vallmo.prefill!(model, s, toks; chunks) :
+            Vallmo.prefill!(model, s, toks; chunks, prefix_cache = false)
         big = filter(>(1), collect(model.chunks))
         for c in big
-            Vallmo.zero_states!(model, s)
-            Vallmo.prefill!(model, s, fill(Int32(5), c); chunks = (c, 1))
+            reset_s!()
+            warm_prefill!(fill(Int32(5), c); chunks = (c, 1))
         end
-        Vallmo.zero_states!(model, s)
-        next = Vallmo.prefill!(model, s, Int32[5]; chunks = (1,))
+        reset_s!()
+        next = warm_prefill!(Int32[5]; chunks = (1,))
         if cfg.ctx >= 2
             Vallmo.decode!((_, _) -> nothing, model, s, [next], [1]; max_new = 2, eos = Int32(0))
         end
         Vallmo.synchronize(model.backend, s)
         if Vallmo.pads_prefill(model.backend) && !isempty(big)
             T_min = last(big)
-            Vallmo.zero_states!(model, s)
+            reset_s!()
             Vallmo.synchronize(model.backend, s)
             t_big = @elapsed begin
-                Vallmo.prefill!(model, s, fill(Int32(5), T_min); chunks = (T_min, 1))
+                warm_prefill!(fill(Int32(5), T_min); chunks = (T_min, 1))
                 Vallmo.synchronize(model.backend, s)
             end
-            Vallmo.zero_states!(model, s)
+            reset_s!()
             Vallmo.synchronize(model.backend, s)
             t_one = @elapsed begin
-                Vallmo.prefill!(model, s, Int32[5]; chunks = (1,))
+                warm_prefill!(Int32[5]; chunks = (1,))
                 Vallmo.synchronize(model.backend, s)
             end
             model.pad_cutoff[] = clamp(floor(Int, t_big / max(t_one, 1e-6)), 1, T_min - 1)
+        end
+        if pool !== nothing
+            Vallmo.release!(s)
+            Vallmo.clear_prefix_cache!(pool)
         end
     end
     @info "programs ready" seconds = round(t; digits = 1) pad_cutoff = model.pad_cutoff[]
@@ -367,7 +459,7 @@ function serve(args::AbstractVector{<:AbstractString})
     st = (; tok, jobs, model.config, cfg.ctx, cfg.max_new, counter = Ref(0),
         model_id = replace(basename(cfg.model_path), r"\.gguf$" => ""),
         created = round(Int, time()))
-    errormonitor(@async Base.invokelatest(serve_worker, model, tok, jobs))
+    errormonitor(@async Base.invokelatest(serve_worker, model, tok, jobs; pool))
 
     @info "serving" cfg.host cfg.port
     # Ctrl+C: threaded SIGINT delivery is unsafe in 1.12 — the
