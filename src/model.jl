@@ -40,8 +40,30 @@ function trunk! end
 function head end
 function with_ctx end
 function states end
+function kv_pool_layers end
+function seq_states end
 function model_weights end
 function embedding end
+
+# Full-attention KV cache: two operations (`kv_write!` and `kv_read`) with
+# dense (`DenseKV`) and paged (`PagedKV`) implementations, so each model family
+# writes its attention once.
+#
+#   DenseKV   per-sequence 4D caches `K, V :: (Dh, Hkv, Ctx, B)`
+#   PagedKV   shared 3D physical pools `K, V :: (Dh, P * Np, Hkv)` read through
+#             `block_table :: (Mp, B)` and written at 1D `slots :: (T * B,)`
+struct DenseKV{A}
+    K::A
+    V::A
+end
+
+struct PagedKV{A, BT, SL}
+    K::A
+    V::A
+    block_table::BT
+    slots::SL
+    page_size::Int
+end
 
 zeroed(like::AbstractArray, T, dims...) = fill!(similar(like, T, dims), zero(T))
 
@@ -109,14 +131,58 @@ function write_kv!(cache, x, positions; ring::Bool = false)
     keep = ring ? ((positions .> 0) .& (positions .> reshape(p_last .- P(L), 1, B))) : (positions .> 0)
     slots = ifelse.(keep, slot_of(positions), reshape(slot_last, 1, B))
     x_new = ifelse.(reshape(keep, 1, 1, T, B), xc, x_last)
-    lin = vec(slots .+ reshape(offset, 1, B))
-    fb = reshape(reshape(cache, Dh, Hkv, L * B)[:, :, lin], Dh, Hkv, T, B)
+    lin = slots .+ reshape(offset, 1, B)
+    fb = reshape(cache, Dh, Hkv, L * B)[:, :, lin]
     vals = ifelse.(reshape(has_valid, 1, 1, 1, B), x_new, fb)
 
     for b in axes(positions, 2)
         cache[:, :, slots[:, b], b:b] = vals[:, :, :, b:b]
     end
     cache
+end
+
+# Write x (Dh, Hkv, T, B) into a 3D paged physical pool (Dh, P * Np, Hkv) at
+# 1-based flat 1D `slots` (length T * B). Storing the pool directly as 3D
+# mutates `pool` in place across Eager, Tempest (donated, zero staged copies),
+# and Reactant. Padded/idle tokens (`positions == 0`) route `slots` to the
+# pool's reserved scratch page so real pages stay untouched.
+function write_paged_kv!(pool, x, slots)
+    xc = eltype(pool) === eltype(x) ? x : eltype(pool).(x)
+    pool[:, slots, :] = @rearrange(xc, "d h t b -> d (t b) h")
+    pool
+end
+
+# Full-attention cache operations: write keys/values at `positions`, and read
+# `(K, V, key_pos)` with K, V shaped `(Dh, S, P, B, Hkv)` and 1-based
+# `key_pos :: (S, P)`. For `DenseKV`, `S = Ctx` and `P = 1` (no gather; Tempest
+# collapses `P = 1` into the dense 4D kernel with zero overhead). For `PagedKV`,
+# `S = page_size` and `P = Mp` gathered through `block_table`.
+function kv_write!(kv::DenseKV, k, v, positions)
+    write_kv!(kv.K, k, positions)
+    write_kv!(kv.V, v, positions)
+    kv
+end
+
+function kv_read(kv::DenseKV)
+    (@rearrange(kv.K, "d h c b -> d c 1 b h"),
+     @rearrange(kv.V, "d h c b -> d c 1 b h"),
+     reshape(1:size(kv.K, 3), :, 1))
+end
+
+function kv_write!(kv::PagedKV, k, v, positions)
+    write_paged_kv!(kv.K, k, kv.slots)
+    write_paged_kv!(kv.V, v, kv.slots)
+    kv
+end
+
+function kv_read(kv::PagedKV)
+    Dh, total, Hkv = size(kv.K)
+    P = kv.page_size
+    Np = total ÷ P
+    Mp = size(kv.block_table, 1)
+    (reshape(kv.K, Dh, P, Np, Hkv)[:, :, kv.block_table, :],
+     reshape(kv.V, Dh, P, Np, Hkv)[:, :, kv.block_table, :],
+     reshape(1:(P * Mp), P, Mp))
 end
 
 # Greedy next token of each sequence after its last valid token, leaving

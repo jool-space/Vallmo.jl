@@ -230,6 +230,7 @@ end
 # available backend (Eager, Tempest, and Reactant when present).
 module CorpusTests
 include("corpus.jl")
+include("paging.jl")
 Base.find_package("Tempest") === nothing ? @info("Tempest not found: its backend's test skipped") : include("tempest.jl")
 Base.find_package("Reactant") === nothing ? @info("Reactant not found: its backend's test skipped") : include("reactant.jl")
 end

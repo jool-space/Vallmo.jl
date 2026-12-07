@@ -55,8 +55,16 @@ const NEVER_EOS = Int32(0)
 typed_weights(c::CorpusCase, T) = Vallmo.model_weights(Dict(k => T.(x) for (k, x) in c.st), c.cfg)
 corpus_model(c::CorpusCase, T; backend = Vallmo.Eager()) = Vallmo.Model(typed_weights(c, T), c.cfg; backend)
 
-sequence_states(s, b) = map(l -> map(x -> selectdim(x, ndims(x), b:b), l), s)
-together_states(ss...) = map((ls...) -> map((xs...) -> cat(xs...; dims = ndims(first(xs))), ls...), ss...)
+slice_batch(x::AbstractArray, b) = selectdim(x, ndims(x), b:b)
+slice_batch(kv::Vallmo.DenseKV, b) = Vallmo.DenseKV(slice_batch(kv.K, b), slice_batch(kv.V, b))
+slice_batch(s::NamedTuple, b) = map(x -> slice_batch(x, b), s)
+sequence_states(s, b) = map(l -> slice_batch(l, b), s)
+
+cat_batch(xs::AbstractArray...) = cat(xs...; dims = ndims(first(xs)))
+cat_batch(kvs::Vallmo.DenseKV...) = Vallmo.DenseKV(cat_batch((kv.K for kv in kvs)...), cat_batch((kv.V for kv in kvs)...))
+cat_batch(ss::NamedTuple...) = map(cat_batch, ss...)
+together_states(ss...) = map(cat_batch, ss...)
+
 agree_states(a, b; rtol) = all(isapprox(x, y; rtol) for (x, y) in zip(Vallmo.arrays(a), Vallmo.arrays(b)))
 
 function run_step!(w, cfg, s, tokens, positions)
@@ -305,7 +313,7 @@ end
             k = T.(Ink.clip(@rearrange(k, "(d h) t b -> d h t b"; d = Dh), cfg.qk_clip))
             v = T.(Vallmo.rms(@rearrange(v, "(d h) t b -> d h t b"; d = Dh), cfg.eps))
 
-            (; K, V) = state
+            (; K, V) = hasproperty(state, :kv) ? state.kv : state
             keys, values = cat(K, k; dims = 3), cat(V, v; dims = 3)
             distance = vcat(Ink.back(K, positions), @rearrange(positions, "t b -> 1 t b") .- @rearrange(positions, "s b -> s 1 b"))
             Ink.write!(K, k, positions)
@@ -367,10 +375,10 @@ end
         lw = w.layers[l_full].attn
         s_new = deepcopy(Vallmo.states(cfg_long, 1, zeros(Float64, 0))[app_full])
         s_ref = deepcopy(s_new)
-        k_hist = 0.2 .* randn(rng, Float64, size(s_new.K, 1), size(s_new.K, 2), 8190, 1)
-        v_hist = 0.2 .* randn(rng, Float64, size(s_new.V, 1), size(s_new.V, 2), 8190, 1)
-        s_new.K[:, :, 1:8190, :] .= k_hist; s_ref.K[:, :, 1:8190, :] .= k_hist
-        s_new.V[:, :, 1:8190, :] .= v_hist; s_ref.V[:, :, 1:8190, :] .= v_hist
+        k_hist = 0.2 .* randn(rng, Float64, size(s_new.kv.K, 1), size(s_new.kv.K, 2), 8190, 1)
+        v_hist = 0.2 .* randn(rng, Float64, size(s_new.kv.V, 1), size(s_new.kv.V, 2), 8190, 1)
+        s_new.kv.K[:, :, 1:8190, :] .= k_hist; s_ref.kv.K[:, :, 1:8190, :] .= k_hist
+        s_new.kv.V[:, :, 1:8190, :] .= v_hist; s_ref.kv.V[:, :, 1:8190, :] .= v_hist
         for pos in (reshape(Int32.(8191:8200), :, 1), Int32[8201; 8202; 0; 0][:, 1:1], reshape(Int32[8203], 1, 1))
             Tlen = size(pos, 1)
             xq = 0.2 .* randn(rng, Float64, cfg_long.D, Tlen, 1)

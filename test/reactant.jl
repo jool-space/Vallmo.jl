@@ -12,5 +12,6 @@ using Reactant
     w = Vallmo.mapleaves(x -> Vallmo.place(backend, x), eager_m.weights)
     compiled = Vallmo.Model(w, c.cfg; backend)
     @test Vallmo.generate(compiled, two; max_new = 4, eos = NEVER_EOS, chunks = (4, 1)) == eager
-    @test sort(collect(keys(compiled.programs))) == [(1, 1), (1, 2), (4, 1)]
+    @test sort(first.(collect(keys(compiled.programs)))) == [(1, 1), (1, 2), (4, 1)]
+    @test Vallmo.generate(compiled, two; max_new = 4, eos = NEVER_EOS, chunks = (4, 1), paged = true, page_size = 4) == eager
 end

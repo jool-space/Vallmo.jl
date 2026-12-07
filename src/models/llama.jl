@@ -11,8 +11,8 @@
 module Llama
 
 using Einops
-import ..wide, ..residual, ..silu, ..linear, ..rms, ..tree, ..content_text, ..zeroed, ..write_kv!
-import ..trunk!, ..head, ..with_ctx, ..states, ..model_weights, ..embedding, ..chat_prompt, ..register_family!
+import ..wide, ..residual, ..silu, ..linear, ..rms, ..tree, ..content_text, ..zeroed, ..DenseKV, ..kv_write!, ..kv_read
+import ..trunk!, ..head, ..with_ctx, ..states, ..kv_pool_layers, ..seq_states, ..model_weights, ..embedding, ..chat_prompt, ..register_family!
 
 Base.@kwdef struct Config
     D::Int
@@ -75,8 +75,17 @@ embedding(w, ::Config) = w.embed_tokens.weight
 function states(cfg::Config, B, like::AbstractArray; alloc = (_, T, dims...) -> zeroed(like, T, dims...))
     (; L, Dh, Hkv, Ctx) = cfg
     T = eltype(like)
-    Tuple((K = alloc(l, T, Dh, Hkv, Ctx, B), V = alloc(l, T, Dh, Hkv, Ctx, B)) for l in 1:L)
+    Tuple(DenseKV(alloc(l, T, Dh, Hkv, Ctx, B), alloc(l, T, Dh, Hkv, Ctx, B)) for l in 1:L)
 end
+
+function kv_pool_layers(cfg::Config, like::AbstractArray; page_size::Int, num_pages::Int, alloc = (_, T, dims...) -> zeroed(like, T, dims...))
+    (; L, Dh, Hkv) = cfg
+    T = eltype(like)
+    Tuple((K = alloc(l, T, Dh, page_size * num_pages, Hkv), V = alloc(l, T, Dh, page_size * num_pages, Hkv)) for l in 1:L)
+end
+
+seq_states(cfg::Config, B, like::AbstractArray; alloc = (_, T, dims...) -> zeroed(like, T, dims...)) =
+    Tuple((;) for _ in 1:cfg.L)
 
 rmsnorm(x, w, eps) = eltype(x).(rms(x, eps) .* wide(w))
 
@@ -119,19 +128,18 @@ function attention!(state, w, cfg, x, positions)
     k = rope(@rearrange(linear(w.k_proj.weight, x), "(d h) t b -> d h t b"; d = Dh), positions, cfg)
     v = @rearrange(linear(w.v_proj.weight, x), "(d h) t b -> d h t b"; d = Dh)
 
-    (; K, V) = state
-    write_kv!(K, k, positions)
-    write_kv!(V, v, positions)
+    kv_write!(state, k, v, positions)
+    K, V, key_pos = kv_read(state)
 
     # Compare directly against the `positions` input so compilers recognize the
     # runtime KV bound for early-exit sweeps; zero padded queries (`positions == 0`,
     # inference-only — `loss` always passes `positions >= 1`) after `V * p`.
-    scores = @einsum(K, eltype(K).(q), "d h c b, d (g h) t b -> c g h t b") ./ sqrt(Float32(Dh))
-    seen = axes(K, 3) .<= @rearrange(positions, "t b -> 1 1 1 t b")
+    scores = @einsum(K, eltype(K).(q), "d s p b h, d (g h) t b -> s p g h t b") ./ sqrt(Float32(Dh))
+    seen = key_pos .<= @rearrange(positions, "t b -> 1 1 1 1 t b")
     scores = ifelse.(seen, scores, typemin(eltype(scores)))
-    p = exp.(scores .- @reduce(maximum, scores, "c g h t b -> 1 g h t b"))
-    p = p ./ @reduce(sum, p, "c g h t b -> 1 g h t b")
-    o = @einsum(V, p, "d h c b, c g h t b -> d (g h) t b")
+    p = exp.(scores .- @reduce(maximum, scores, "s p g h t b -> 1 1 g h t b"))
+    p = p ./ @reduce(sum, p, "s p g h t b -> 1 1 g h t b")
+    o = @einsum(V, p, "d s p b h, s p g h t b -> d (g h) t b")
     o = ifelse.(@rearrange(positions .> 0, "t b -> 1 1 t b"), o, zero(eltype(o)))
     linear(w.o_proj.weight, @rearrange(o, "d h t b -> (d h) t b"))
 end

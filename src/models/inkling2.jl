@@ -27,8 +27,8 @@
 module Inkling2
 
 using Einops
-import ..wide, ..sigmoid, ..softcap, ..linear, ..linear32, ..rms, ..topk, ..gather_rows, ..tree, ..Tree, ..stored, ..content_text, ..zeroed, ..valid_counts, ..gather_tail, ..write_kv!, ..logsumexp
-import ..trunk!, ..head, ..with_ctx, ..states, ..model_weights, ..embedding, ..chat_prompt, ..reply_channels, ..register_family!
+import ..wide, ..sigmoid, ..softcap, ..linear, ..linear32, ..rms, ..topk, ..gather_rows, ..tree, ..Tree, ..stored, ..content_text, ..zeroed, ..valid_counts, ..gather_tail, ..write_kv!, ..DenseKV, ..kv_write!, ..kv_read, ..logsumexp
+import ..trunk!, ..head, ..with_ctx, ..states, ..kv_pool_layers, ..seq_states, ..model_weights, ..embedding, ..chat_prompt, ..reply_channels, ..register_family!
 
 # A config is constants, every field a number or a tuple of them: a compiler
 # takes an array among a call's arguments, a config's fields too, for an
@@ -112,17 +112,36 @@ applications(cfg) = (core = core_layers(cfg);
 # and `min(window, Ctx)` for a sliding window's ring (slot mod(p - 1, L) + 1).
 ring(cfg, sliding) = sliding ? min(cfg.window, cfg.Ctx) : cfg.Ctx
 
-function states(cfg::Config, B, like::AbstractArray; alloc = (_, T, dims...) -> zeroed(like, T, dims...))
+function app_state(cfg::Config, l::Int, B, like::AbstractArray, alloc; full_kv::Bool)
     (; D, convK) = cfg
     T = eltype(like)
-    Tuple(begin
-        _, Hkv, Dh = cfg.sliding[l] ? cfg.swa : cfg.full
-        L = ring(cfg, cfg.sliding[l])
-        (K = alloc(l, T, Dh, Hkv, L, B), V = alloc(l, T, Dh, Hkv, L, B),
-         kconv = alloc(l, T, Dh * Hkv, convK - 1, B), vconv = alloc(l, T, Dh * Hkv, convK - 1, B),
-         aconv = alloc(l, T, D, convK - 1, B), mconv = alloc(l, T, D, convK - 1, B))
-    end for l in applications(cfg))
+    sliding = cfg.sliding[l]
+    _, Hkv, Dh = sliding ? cfg.swa : cfg.full
+    kv = if sliding
+        L = ring(cfg, true)
+        (K = alloc(l, T, Dh, Hkv, L, B), V = alloc(l, T, Dh, Hkv, L, B))
+    elseif full_kv
+        (kv = DenseKV(alloc(l, T, Dh, Hkv, cfg.Ctx, B), alloc(l, T, Dh, Hkv, cfg.Ctx, B)),)
+    else
+        (;)
+    end
+    merge(kv, (kconv = alloc(l, T, Dh * Hkv, convK - 1, B), vconv = alloc(l, T, Dh * Hkv, convK - 1, B),
+               aconv = alloc(l, T, D, convK - 1, B), mconv = alloc(l, T, D, convK - 1, B)))
 end
+
+states(cfg::Config, B, like::AbstractArray; alloc = (_, T, dims...) -> zeroed(like, T, dims...)) =
+    Tuple(app_state(cfg, l, B, like, alloc; full_kv = true) for l in applications(cfg))
+
+function kv_pool_layers(cfg::Config, like::AbstractArray; page_size::Int, num_pages::Int, alloc = (_, T, dims...) -> zeroed(like, T, dims...))
+    T = eltype(like)
+    _, Hkv, Dh = cfg.full
+    Tuple(cfg.sliding[l] ? nothing :
+        (K = alloc(l, T, Dh, page_size * num_pages, Hkv), V = alloc(l, T, Dh, page_size * num_pages, Hkv))
+        for l in applications(cfg))
+end
+
+seq_states(cfg::Config, B, like::AbstractArray; alloc = (_, T, dims...) -> zeroed(like, T, dims...)) =
+    Tuple(app_state(cfg, l, B, like, alloc; full_kv = false) for l in applications(cfg))
 
 # Inkling's norm weighs by w.
 rmsnorm(x, w, eps) = eltype(w).(rms(x, eps) .* wide(w))
@@ -216,41 +235,38 @@ function attention!(state, w, cfg, xq, xk, xv, positions, sliding)
     k = T.(clip(@rearrange(k, "(d h) t b -> d h t b"; d = Dh), cfg.qk_clip))
     v = T.(rms(@rearrange(v, "(d h) t b -> d h t b"; d = Dh), cfg.eps))
 
-    (; K, V) = state
+    sink = @rearrange(wide(linear(w.attn_sink_proj.weight, xq)), "h t b -> 1 h t b")
     if sliding
-        keys, values = cat(K, k; dims = 3), cat(V, v; dims = 3)
-        distance = vcat(back(K, positions), @rearrange(positions, "t b -> 1 t b") .- @rearrange(positions, "s b -> s 1 b"))
-        write!(K, k, positions)
-        write!(V, v, positions)
+        keys = @rearrange(cat(state.K, k; dims = 3), "d h c b -> d c 1 b h")
+        values = @rearrange(cat(state.V, v; dims = 3), "d h c b -> d c 1 b h")
+        distance = @rearrange(vcat(back(state.K, positions), @rearrange(positions, "t b -> 1 t b") .- @rearrange(positions, "s b -> s 1 b")), "c t b -> c 1 t b")
+        write!(state.K, k, positions)
+        write!(state.V, v, positions)
+        seen = @rearrange(0 .<= distance .< min.(cfg.window, @rearrange(positions, "t b -> 1 1 t b")), "s p t b -> s p 1 1 t b")
     else
-        # Full attention uses a linear write-first cache (slot p holds position
-        # p) so `seen` compares `axes(K, 3) .<= positions` directly and Tempest's
-        # observed-mask analysis skips KV tiles past `positions`.
-        write_kv!(K, k, positions; ring = false)
-        write_kv!(V, v, positions; ring = false)
-        keys, values = K, V
-        distance = @rearrange(positions, "t b -> 1 t b") .- axes(K, 3)
+        # Full attention uses a write-first cache (dense or paged) so `seen`
+        # compares `key_pos .<= positions` directly and Tempest's observed-mask
+        # analysis skips KV tiles past `positions`.
+        kv_write!(state.kv, k, v, positions)
+        keys, values, key_pos = kv_read(state.kv)
+        distance = @rearrange(positions, "t b -> 1 1 t b") .- key_pos
+        seen = key_pos .<= @rearrange(positions, "t b -> 1 1 1 1 t b")
     end
 
     extent = size(w.rel_logits_proj.proj, 1)
     profiles = w.rel_logits_proj.proj[clamp.(distance, 0, extent - 1) .+ 1, :]
-    bias = @einsum(profiles, @rearrange(r, "e (g h) t b -> e g h t b"; h = Hkv), "c t b e, e g h t b -> c g h t b")
-    bias = ifelse.(@rearrange(distance .< extent, "c t b -> c 1 1 t b"), wide(bias), 0.0f0)
+    bias = @einsum(profiles, @rearrange(r, "e (g h) t b -> e g h t b"; h = Hkv), "s p t b e, e g h t b -> s p g h t b")
+    bias = ifelse.(@rearrange(distance .< extent, "s p t b -> s p 1 1 t b"), wide(bias), 0.0f0)
 
-    scores = @einsum(keys, T.(q), "d h c b, d (g h) t b -> c g h t b") ./ sqrt(Float32(Dh)) .+ bias
-    # A key is seen from no further back than the window, and is a position
-    # (at least 1): a slot no call has written holds none.
-    seen = sliding ? @rearrange(0 .<= distance .< min.(cfg.window, @rearrange(positions, "t b -> 1 t b")), "c t b -> c 1 1 t b") :
-        axes(K, 3) .<= @rearrange(positions, "t b -> 1 1 1 t b")
+    scores = @einsum(keys, T.(q), "d s p b h, d (g h) t b -> s p g h t b") ./ sqrt(Float32(Dh)) .+ bias
     scores = ifelse.(seen, scores, typemin(eltype(scores)))
-    lse = logsumexp(scores; dims = 1)
-    o = @einsum(values, exp.(scores .- lse), "d h c b, c g h t b -> d (g h) t b")
-    sink = @rearrange(wide(linear(w.attn_sink_proj.weight, xq)), "h t b -> 1 h t b")
+    lse = logsumexp(scores; dims = (1, 2))
+    o = @einsum(values, exp.(scores .- lse), "d s p b h, s p g h t b -> d (g h) t b")
     # Sink gate: Z / (Z + exp(sink - m)) = sigmoid(lse - sink), written stably
     # with exp(-|x|) so it neither overflows nor NaNs even at lse == -Inf.
     # For padded queries (`positions == 0`) `scores` are all -Inf and `o` is NaN,
     # so mask after multiplying by `scale`.
-    x = @rearrange(lse, "1 g h t b -> 1 (g h) t b") .- sink
+    x = @rearrange(lse, "1 1 g h t b -> 1 (g h) t b") .- sink
     ex = exp.(.-abs.(x))
     scale = ifelse.(x .>= zero(eltype(x)), one(eltype(x)), ex) ./ (one(eltype(x)) .+ ex)
     o = ifelse.(@rearrange(positions .> 0, "t b -> 1 1 t b"), o .* scale, zero(eltype(o)))
