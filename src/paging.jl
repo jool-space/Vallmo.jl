@@ -6,7 +6,7 @@
 # and page `capacity + 1` is the reserved scratch page absorbing writes from
 # padded/idle tokens (`positions == 0`). Hybrid per-sequence states (Qwen3.5
 # DeltaNet `(S, conv)`, Inkling-2 sliding-window rings and short convs) remain
-# per-sequence and are merged with the shared pool layers into `PagedStates`.
+# per-sequence and are merged with the shared pool layers as `PagedKV` entries.
 #
 # Invariant: a physical page `p` is written to ONLY when `refcount[p] == 1` and
 # `page_key[p] === nothing` (i.e. an uncached private page). Once a page reaches
@@ -16,34 +16,16 @@
 
 const DEFAULT_PAGE_SIZE = 32
 
-# Whether a model family carries per-sequence non-KV state (DeltaNet / SWA /
-# short convolutions) beside full-attention KV caches, and the byte footprint
-# of one B = 1 sequence's non-KV state (used to size default snapshot stride
-# and LRU budget).
-has_seq_state(::Llama.Config) = false
-has_seq_state(cfg::Qwen35.Config) = any(!=("full_attention"), cfg.layer_types)
-has_seq_state(::Inkling2.Config) = true
-
-seq_state_bytes(::Llama.Config, ::Type) = 0
-function seq_state_bytes(cfg::Qwen35.Config, ::Type{T}) where {T}
-    (; DkL, HkL, DvL, HvL, convK, layer_types) = cfg
-    high = promote_type(T, Float32)
-    n = 2 * DkL * HkL + DvL * HvL
-    count(!=("full_attention"), layer_types) * (DkL * DvL * HvL * sizeof(high) + n * convK * sizeof(T))
-end
-function seq_state_bytes(cfg::Inkling2.Config, ::Type{T}) where {T}
-    (; D, convK) = cfg
-    L_swa = Inkling2.ring(cfg, true)
+# Byte footprint of one B = 1 sequence's non-KV state and whether a model
+# family carries per-sequence state beside full-attention KV caches — derived
+# directly from `seq_states` with a zero-allocation counting allocator so no
+# family needs hand-maintained shape formulas here.
+function seq_state_bytes(cfg, ::Type{T}) where {T}
     bytes = 0
-    for l in Inkling2.applications(cfg)
-        _, Hkv, Dh = cfg.sliding[l] ? cfg.swa : cfg.full
-        if cfg.sliding[l]
-            bytes += 2 * Dh * Hkv * L_swa * sizeof(T)
-        end
-        bytes += 2 * (Dh * Hkv + D) * (convK - 1) * sizeof(T)
-    end
+    seq_states(cfg, 1, Vector{T}(); alloc = (_, E, dims...) -> (bytes += sizeof(E) * prod(dims); nothing))
     bytes
 end
+has_seq_state(cfg) = seq_state_bytes(cfg, Float32) > 0
 
 function kv_page_bytes(layers, page_size::Int)
     bytes = 0
@@ -352,54 +334,40 @@ function fork_sequence(m::Model, src::PagedSequence)
     PagedSequence(pool, pages, nodes, src.len, src.contiguous, copy(src.tokens), clone_seq_states(m, src.seq_state))
 end
 
-# Longest reusable cached full-page prefix of `ids` in `pool` (leaving at least
-# one token unprefilled so `prefill!` produces next-token logits), without
-# mutating refcounts.
-function peek_prefix_length(pool::KVPool, ids::AbstractVector{Int32})
+# Walk `pool.prefix_index` along full pages of `ids` (leaving at least one
+# trailing token unprefilled so `prefill!` produces next-token logits),
+# returning `(entries, usable)` where `usable` is the deepest reusable page.
+# On pure full-attention models every matched full page is reusable; on hybrid
+# models we stop at the deepest matched page carrying a saved `seq_snapshot`.
+function walk_prefix(pool::KVPool, ids::AbstractVector{Int32})
     P = pool.page_size
     max_pages = fld(max(0, length(ids) - 1), P)
-    max_pages == 0 && return 0
+    entries = PrefixEntry[]
     parent = UInt64(0)
     usable = 0
     for k in 1:max_pages
         tok = Int32[ids[(k - 1) * P + j] for j in 1:P]
         entry = get(pool.prefix_index, (parent, tok), nothing)
         entry === nothing && break
+        push!(entries, entry)
         if !pool.hybrid || entry.seq_snapshot !== nothing
             usable = k
         end
         parent = entry.node
     end
-    usable * P
+    entries, usable
 end
 
-# Match the longest reusable cached full-page prefix of `ids` (leaving at least
-# one token unprefilled so `prefill!` produces next-token logits). On pure full-
-# attention models every matched full page is reusable; on hybrid models we stop
-# at the deepest matched page carrying a saved `seq_snapshot`.
+# Longest reusable cached full-page prefix of `ids` in `pool`, without
+# mutating refcounts.
+peek_prefix_length(pool::KVPool, ids::AbstractVector{Int32}) = last(walk_prefix(pool, ids)) * pool.page_size
+
+# Match the longest reusable cached full-page prefix of `ids` into an empty
+# `PagedSequence`, retaining its physical pages and restoring any hybrid snapshot.
 function match_prefix!(m::Model, seq::PagedSequence, ids::AbstractVector{Int32})
     seq.len == 0 && isempty(seq.pages) || error("match_prefix! requires an empty PagedSequence")
     pool, P = seq.pool, seq.pool.page_size
-    max_pages = fld(max(0, length(ids) - 1), P)
-    max_pages == 0 && return 0
-
-    matched_entries = PrefixEntry[]
-    parent = UInt64(0)
-    for k in 1:max_pages
-        tok = Int32[ids[(k - 1) * P + j] for j in 1:P]
-        entry = get(pool.prefix_index, (parent, tok), nothing)
-        entry === nothing && break
-        push!(matched_entries, entry)
-        parent = entry.node
-    end
-    isempty(matched_entries) && return 0
-
-    usable = if pool.hybrid
-        j = findlast(e -> e.seq_snapshot !== nothing, matched_entries)
-        j === nothing ? 0 : j
-    else
-        length(matched_entries)
-    end
+    matched_entries, usable = walk_prefix(pool, ids)
     usable == 0 && return 0
 
     for k in 1:usable
@@ -580,12 +548,16 @@ function sync_seq_states!(m::Model, batch::PagedBatch)
 end
 
 function paged_states_view(batch::PagedBatch, slots_dev)
-    combined = map((p, s) -> p === nothing ? s : merge(p, s), batch.pool.layers, batch.seq_state)
-    PagedStates(combined, batch.block_table, slots_dev, batch.pool.page_size)
+    P = batch.pool.page_size
+    map(batch.pool.layers, batch.seq_state) do p, s
+        p === nothing && return s
+        kv = PagedKV(p.K, p.V, batch.block_table, slots_dev, P)
+        isempty(s) ? kv : merge((; kv), s)
+    end
 end
 
 # Prepare `block_table` and `slots` for a `(T, B)` step with host `pos_host`,
-# allocate any needed writable pages, and return `(PagedStates, slots_dev)`.
+# allocate any needed writable pages, and return the layer states tuple with `PagedKV`.
 function prepare_step!(m::Model, batch::PagedBatch, pos_host::AbstractMatrix{Int32})
     pool, P = batch.pool, batch.pool.page_size
     T, B = size(pos_host)
@@ -654,42 +626,69 @@ function commit_step!(m::Model, batch::PagedBatch, tok_host::AbstractMatrix{Int3
     nothing
 end
 
-arrays(p::KVPool) = Iterators.flatten(l === nothing ? () : values(l) for l in p.layers)
-arrays(b::PagedBatch) = Iterators.flatten((arrays(b.pool), arrays(b.seq_state), (b.block_table,), values(b.slot_bufs)))
-
-function prefill!(m::Model, batch::PagedBatch, prompt; from = 0, chunks = m.chunks, prefix_cache::Bool = true)
-    length(batch.seqs) == 1 || throw(ArgumentError("prefill! requires a single-sequence PagedBatch (got B = $(length(batch.seqs)))"))
-    from + length(prompt) <= m.config.Ctx || throw(ArgumentError("$from + $(length(prompt)) tokens do not fit Ctx = $(m.config.Ctx)"))
-    if prefix_cache && from == 0 && batch.seqs[1].len == 0
-        matched = match_prefix!(m, batch.seqs[1], Int32.(prompt))
-        if matched > 0
-            from = matched
-            prompt = @view prompt[matched+1:end]
-        end
-    end
-    at, next = 0, nothing
-    for (T, valid) in prefill_steps(length(prompt), chunks; pad = pads_prefill(m.backend), pad_cutoff = m.pad_cutoff[])
-        if valid == T
-            tok_host = reshape(Int32.(prompt[at+1:at+T]), T, 1)
-            pos_host = reshape(Int32.(from+at+1:from+at+T), T, 1)
-        else
-            tok_host = fill(Int32(prompt[at+valid]), T, 1)
-            tok_host[1:valid, 1] .= Int32.(prompt[at+1:at+valid])
-            pos_host = zeros(Int32, T, 1)
-            pos_host[1:valid, 1] .= Int32.(from+at+1:from+at+valid)
-        end
-        ps = prepare_step!(m, batch, pos_host)
-        tokens = on_device(m, tok_host)
-        positions = on_device(m, pos_host)
-        next = forward!(m, ps, tokens, positions)
-        commit_step!(m, batch, tok_host, pos_host)
-        at += valid
-    end
-    checkpoint_prefix!(m, batch.seqs[1])
-    with_device_of(m.backend, next) do
-        Int32(only(Array(next)))
-    end
+collect_arrays!(out, p::KVPool) = (foreach(l -> collect_arrays!(out, l), p.layers); out)
+function collect_arrays!(out, b::PagedBatch)
+    collect_arrays!(out, b.pool)
+    collect_arrays!(out, b.seq_state)
+    push!(out, b.block_table)
+    foreach(x -> push!(out, x), values(b.slot_bufs))
+    out
 end
+
+# Truncate a single-sequence `PagedBatch` back to length `from < seq.len`,
+# releasing pages past `from` in reverse (leaves-first) order so rewritten
+# pages never mix new tokens with stale KV or attach stale hybrid snapshots.
+function truncate!(m::Model, batch::PagedBatch, from::Int)
+    from >= 0 || throw(ArgumentError("from must be >= 0, got $from"))
+    seq = batch.seqs[1]
+    from >= seq.len && return batch
+    pool, P = batch.pool, batch.pool.page_size
+    if from == 0
+        release!(seq)
+        pool.hybrid && zero_states!(m, batch.seq_state)
+        return batch
+    end
+    if pool.hybrid
+        k = from ÷ P
+        key = (from % P == 0 && seq.contiguous && k <= length(seq.pages)) ? pool.page_key[seq.pages[k]] : nothing
+        entry = key === nothing ? nothing : get(pool.prefix_index, key, nothing)
+        if entry === nothing || entry.seq_snapshot === nothing
+            throw(ArgumentError("cannot rewind hybrid PagedBatch from $(seq.len) to $from without a cached snapshot at position $from"))
+        end
+        copy_states!(m, batch.seq_state, entry.seq_snapshot)
+        _touch_snapshot!(pool, key)
+    end
+    keep_pages = cld(from, P)
+    for i in length(seq.pages):-1:(keep_pages + 1)
+        release_page!(pool, seq.pages[i])
+    end
+    resize!(seq.pages, keep_pages)
+    resize!(seq.nodes, keep_pages)
+    if from % P != 0 && keep_pages >= 1
+        seq.nodes[keep_pages] = UInt64(0)
+    end
+    resize!(seq.tokens, min(length(seq.tokens), from))
+    seq.len = from
+    batch
+end
+
+function prepare_prefill!(m::Model, batch::PagedBatch, prompt, from; prefix_cache::Bool = true)
+    length(batch.seqs) == 1 || throw(ArgumentError("prefill! requires a single-sequence PagedBatch (got B = $(length(batch.seqs)))"))
+    seq = batch.seqs[1]
+    from < seq.len && truncate!(m, batch, from)
+    if prefix_cache && from == 0 && seq.len == 0
+        matched = match_prefix!(m, seq, Int32.(prompt))
+        if matched > 0
+            return (matched, @view prompt[matched+1:end])
+        end
+    end
+    (from, prompt)
+end
+
+finish_prefill!(m::Model, batch::PagedBatch) = checkpoint_prefix!(m, batch.seqs[1])
+check_batch(batch::PagedBatch, B::Int) =
+    B == length(batch.seqs) || throw(ArgumentError("batch has $(length(batch.seqs)) sequences, got $B next tokens"))
+finish_decode!(m::Model, batch::PagedBatch) = sync_seq_states!(m, batch)
 
 function prefill_paged(m::Model, prompts; chunks = m.chunks, pool = nothing,
                        page_size::Int = DEFAULT_PAGE_SIZE, num_pages = nothing, prefix_cache::Bool = true)
@@ -707,36 +706,4 @@ function prefill_paged(m::Model, prompts; chunks = m.chunks, pool = nothing,
     end
     batch = B == 1 ? first_one : PagedBatch(m, seqs)
     batch, next
-end
-
-function decode!(f, m::Model, batch::PagedBatch, next, fed; max_new, eos = m.config.eos)
-    B, Ctx = length(next), m.config.Ctx
-    B == length(batch.seqs) || throw(ArgumentError("batch has $(length(batch.seqs)) sequences, got $(B) next tokens"))
-    last, new = collect(Int32, next), ones(Int, B)
-    foreach(b -> f(b, last[b]), 1:B)
-    at(b) = fed[b] + new[b]
-    stopped(b) = last[b] == eos || new[b] >= max_new || at(b) > Ctx
-    tokens, positions = on_device(m, zeros(Int32, 1, B)), on_device(m, zeros(Int32, 1, B))
-    while !all(stopped, 1:B)
-        pos = Int32[stopped(b) ? 0 : min(at(b), Ctx) for b in 1:B]
-        tok_host = reshape(last, 1, B)
-        pos_host = reshape(pos, 1, B)
-        ps = prepare_step!(m, batch, pos_host)
-        with_device_of(m.backend, tokens) do
-            copyto!(tokens, tok_host)
-            copyto!(positions, pos_host)
-        end
-        raw = forward!(m, ps, tokens, positions)
-        commit_step!(m, batch, tok_host, pos_host)
-        out = with_device_of(m.backend, raw) do
-            Array(raw)
-        end
-        for b in 1:B
-            stopped(b) && continue
-            last[b], new[b] = out[b], new[b] + 1
-            f(b, last[b])
-        end
-    end
-    sync_seq_states!(m, batch)
-    batch
 end

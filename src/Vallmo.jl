@@ -19,7 +19,7 @@ public forward!, loss, chat_prompt, prompt_cache_prefix, reply_channels
 include("engine.jl")
 include("paging.jl")
 public Model, load, states, on_device, prefill!, prefill, decode!, generate, synchronize
-public KVPool, PagedStates, PagedSequence, PagedBatch, release!, reset!, fork_sequence, match_prefix!, clear_prefix_cache!, checkpoint_prefix!, cached_snapshots
+public KVPool, DenseKV, PagedKV, PagedSequence, PagedBatch, release!, reset!, fork_sequence, match_prefix!, clear_prefix_cache!, checkpoint_prefix!, cached_snapshots
 public Backend, Eager, TempestBackend, ReactantBackend
 
 end

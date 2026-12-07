@@ -10,7 +10,7 @@ using Tempest
     eager = Vallmo.generate(corpus_model(c, Float32), two; max_new = 4, eos = NEVER_EOS, chunks = (4, 1))
     compiled = corpus_model(c, Float32; backend = Vallmo.TempestBackend())
     @test Vallmo.generate(compiled, two; max_new = 4, eos = NEVER_EOS, chunks = (4, 1)) == eager
-    @test sort(collect(keys(compiled.programs))) == [(1, 1), (1, 2), (4, 1)]
+    @test sort(first.(collect(keys(compiled.programs)))) == [(1, 1), (1, 2), (4, 1)]
 end
 
 @testset "Tempest topk(x, 8) recurrence" begin
@@ -30,19 +30,20 @@ end
     tok_pad = Vallmo.prefill!(compiled, s_pad, p)
     @test tok_pad == tok_ref
     @test agree_states(s_pad, s_ref; rtol = 1e-4)
-    @test sort(collect(keys(compiled.programs))) == [(8, 1)]
+    @test sort(first.(collect(keys(compiled.programs)))) == [(8, 1)]
 end
 
 @testset "Tempest attention early-exit mask reads: $(c.name)" for c in CORPUS
     compiled = corpus_model(c, Float32; backend = Vallmo.TempestBackend())
     s = Vallmo.states(compiled, 1)
     Vallmo.prefill!(compiled, s, Int32[1]; chunks = (1,))
-    plan = compiled.programs[(1, 1)].executable.plan
+    prog11 = only(values(compiled.programs))
+    plan = prog11.executable.plan
     st = Tempest.Compiler.structure(plan)
     n_full = c.cfg isa Vallmo.Llama.Config ? c.cfg.L :
         c.cfg isa Vallmo.Qwen35.Config ? count(==("full_attention"), c.cfg.layer_types) :
         count(l -> !c.cfg.sliding[l], Vallmo.Inkling2.applications(c.cfg))
-    lines = split(sprint(Tempest.explain, compiled.programs[(1, 1)]), '\n')
+    lines = split(sprint(Tempest.explain, prog11), '\n')
     @test count(l -> occursin("online softmax", l), lines) >= n_full
     # Every full-attention application compares `axes(K, 3) .<= positions`
     # directly so Tempest's observed-mask analysis binds `%pos` to its kernels
@@ -98,7 +99,9 @@ end
 end
 
 @testset "Tempest idle sequence cache bit-identical: $(c.name)" for c in CORPUS
-    kv_caches(s) = [getfield(l, f) for l in s for f in (:K, :V) if hasproperty(l, f)]
+    kv_caches(s) = AbstractArray[x for l in s for x in (l isa Vallmo.DenseKV ? (l.K, l.V) :
+        hasproperty(l, :kv) ? (l.kv.K, l.kv.V) :
+        hasproperty(l, :K) ? (l.K, l.V) : ())]
     eager = corpus_model(c, Float32)
     compiled = corpus_model(c, Float32; backend = Vallmo.TempestBackend())
 
@@ -119,7 +122,7 @@ end
         pos[1:n_valid_1, 1] .= Int32.(base_pos:(base_pos + n_valid_1 - 1))
 
         next_e = Vallmo.forward!(eager.weights, c.cfg, s_eager, tok, pos)
-        prog = get!(compiled.programs, (nT, 2)) do
+        prog = get!(compiled.programs, Vallmo.program_key(s_comp, tok)) do
             compile(Vallmo.forward!, compiled.weights, c.cfg, s_comp, tok, pos)
         end
         next_c = prog(compiled.weights, c.cfg, s_comp, tok, pos)
@@ -131,7 +134,9 @@ end
 end
 
 @testset "Tempest K/V cache donation: $(c.name)" for c in CORPUS
-    kv_ids(s) = Set(objectid(getfield(l, f)) for l in s for f in (:K, :V) if hasproperty(l, f))
+    kv_ids(s) = Set(objectid(x) for l in s for x in (l isa Vallmo.DenseKV ? (l.K, l.V) :
+        hasproperty(l, :kv) ? (l.kv.K, l.kv.V) :
+        hasproperty(l, :K) ? (l.K, l.V) : ()))
     function kv_donation(compiled, s, tok, pos)
         prog = compile(Vallmo.forward!, compiled.weights, c.cfg, s, tok, pos)
         g = prog.executable.plan.graph

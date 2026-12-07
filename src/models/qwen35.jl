@@ -19,7 +19,7 @@ module Qwen35
 
 using Einops
 using Statistics: mean
-import ..wide, ..residual, ..silu, ..sigmoid, ..softplus, ..linear, ..rms, ..unit, ..tree, ..content_text, ..zeroed, ..valid_counts, ..gather_tail, ..write_kv!, ..write_paged_kv!, ..paged_attention, ..layer_states, ..paging
+import ..wide, ..residual, ..silu, ..sigmoid, ..softplus, ..linear, ..rms, ..unit, ..tree, ..content_text, ..zeroed, ..valid_counts, ..gather_tail, ..DenseKV, ..kv_write!, ..kv_read
 import ..trunk!, ..head, ..with_ctx, ..states, ..kv_pool_layers, ..seq_states, ..model_weights, ..embedding, ..chat_prompt, ..prompt_cache_prefix, ..reply_channels, ..register_family!
 
 # What the model reads of a checkpoint's config, under the names its code
@@ -91,15 +91,19 @@ embedding(w, ::Config) = w.embed_tokens.weight
 # The states of B sequences, empty: arrays of the kind of `like` (an `Array`,
 # a `CuArray`), the caches and the conv's inputs in its element type, the delta
 # rule's S at least in Float32, as the rule below computes it.
-function states(cfg::Config, B, like::AbstractArray; alloc = (_, T, dims...) -> zeroed(like, T, dims...))
+function layer_state(cfg::Config, l::Int, B, like::AbstractArray, alloc; full_kv::Bool)
     (; Dh, Hkv, Ctx, DkL, HkL, DvL, HvL, convK, layer_types) = cfg
     low, high = eltype(like), promote_type(eltype(like), Float32)
-    n = 2DkL * HkL + DvL * HvL
-    Tuple(kind == "full_attention" ?
-        (K = alloc(l, low, Dh, Hkv, Ctx, B), V = alloc(l, low, Dh, Hkv, Ctx, B)) :
+    if layer_types[l] == "full_attention"
+        full_kv ? DenseKV(alloc(l, low, Dh, Hkv, Ctx, B), alloc(l, low, Dh, Hkv, Ctx, B)) : (;)
+    else
+        n = 2DkL * HkL + DvL * HvL
         (S = alloc(l, high, DkL, DvL, HvL, B), conv = alloc(l, low, n, convK, B))
-        for (l, kind) in enumerate(layer_types))
+    end
 end
+
+states(cfg::Config, B, like::AbstractArray; alloc = (_, T, dims...) -> zeroed(like, T, dims...)) =
+    Tuple(layer_state(cfg, l, B, like, alloc; full_kv = true) for l in eachindex(cfg.layer_types))
 
 function kv_pool_layers(cfg::Config, like::AbstractArray; page_size::Int, num_pages::Int, alloc = (_, T, dims...) -> zeroed(like, T, dims...))
     (; Dh, Hkv, layer_types) = cfg
@@ -110,15 +114,8 @@ function kv_pool_layers(cfg::Config, like::AbstractArray; page_size::Int, num_pa
         for (l, kind) in enumerate(layer_types))
 end
 
-function seq_states(cfg::Config, B, like::AbstractArray; alloc = (_, T, dims...) -> zeroed(like, T, dims...))
-    (; DkL, HkL, DvL, HvL, convK, layer_types) = cfg
-    low, high = eltype(like), promote_type(eltype(like), Float32)
-    n = 2DkL * HkL + DvL * HvL
-    Tuple(kind == "full_attention" ?
-        (;) :
-        (S = alloc(l, high, DkL, DvL, HvL, B), conv = alloc(l, low, n, convK, B))
-        for (l, kind) in enumerate(layer_types))
-end
+seq_states(cfg::Config, B, like::AbstractArray; alloc = (_, T, dims...) -> zeroed(like, T, dims...)) =
+    Tuple(layer_state(cfg, l, B, like, alloc; full_kv = false) for l in eachindex(cfg.layer_types))
 
 # Qwen's norm weighs by 1 + w.
 rmsnorm(x, w, eps) = eltype(x).(rms(x, eps) .* (1 .+ wide(w)))
@@ -151,7 +148,7 @@ end
 # values are written into the state's caches at the tokens' positions, each
 # sequence at its own, and each query reads its sequence's cache up to its own
 # position, which is causality and the cache's length at once.
-function attention!(state, w, cfg, x, positions, pg = nothing)
+function attention!(state, w, cfg, x, positions)
     (; Dh, eps) = cfg
     qg = @rearrange(linear(w.q_proj.weight, x), "(d s h) t b -> d s h t b"; d = Dh, s = 2)
     q = rope(rmsnorm(qg[:, 1, :, :, :], w.q_norm.weight, eps), positions, cfg)
@@ -160,29 +157,22 @@ function attention!(state, w, cfg, x, positions, pg = nothing)
     k = rope(rmsnorm(k, w.k_norm.weight, eps), positions, cfg)
     v = @rearrange(linear(w.v_proj.weight, x), "(d h) t b -> d h t b"; d = Dh)
 
-    (; K, V) = state
-    o = if pg === nothing
-        write_kv!(K, k, positions)
-        write_kv!(V, v, positions)
+    kv_write!(state, k, v, positions)
+    K, V, key_pos = kv_read(state)
 
-        # The scores read the queries in the cache's type, as the rule has a
-        # product's operands. The output's product reads the softmax as it is: p
-        # rounded would be another model, its division no longer the product's.
-        # Compare directly against the `positions` input so compilers recognize the
-        # runtime KV bound for early-exit sweeps; zero padded queries (`positions == 0`,
-        # inference-only — `loss` always passes `positions >= 1`) after `V * p`.
-        scores = @einsum(K, eltype(K).(q), "d h c b, d (g h) t b -> c g h t b") ./ sqrt(Float32(Dh))
-        seen = axes(K, 3) .<= @rearrange(positions, "t b -> 1 1 1 t b")
-        scores = ifelse.(seen, scores, typemin(eltype(scores)))
-        p = exp.(scores .- @reduce(maximum, scores, "c g h t b -> 1 g h t b"))
-        p = p ./ @reduce(sum, p, "c g h t b -> 1 g h t b")
-        o = @einsum(V, p, "d h c b, c g h t b -> d (g h) t b")
-        ifelse.(@rearrange(positions .> 0, "t b -> 1 1 t b"), o, zero(eltype(o)))
-    else
-        write_paged_kv!(K, k, pg.slots)
-        write_paged_kv!(V, v, pg.slots)
-        paged_attention(K, V, q, positions, pg.block_table, pg.page_size)
-    end
+    # The scores read the queries in the cache's type, as the rule has a
+    # product's operands. The output's product reads the softmax as it is: p
+    # rounded would be another model, its division no longer the product's.
+    # Compare directly against the `positions` input so compilers recognize the
+    # runtime KV bound for early-exit sweeps; zero padded queries (`positions == 0`,
+    # inference-only — `loss` always passes `positions >= 1`) after `V * p`.
+    scores = @einsum(K, eltype(K).(q), "d s p b h, d (g h) t b -> s p g h t b") ./ sqrt(Float32(Dh))
+    seen = key_pos .<= @rearrange(positions, "t b -> 1 1 1 1 t b")
+    scores = ifelse.(seen, scores, typemin(eltype(scores)))
+    p = exp.(scores .- @reduce(maximum, scores, "s p g h t b -> 1 1 g h t b"))
+    p = p ./ @reduce(sum, p, "s p g h t b -> 1 1 g h t b")
+    o = @einsum(V, p, "d s p b h, s p g h t b -> d (g h) t b")
+    o = ifelse.(@rearrange(positions .> 0, "t b -> 1 1 t b"), o, zero(eltype(o)))
     o = o .* sigmoid.(gate)
     linear(w.o_proj.weight, @rearrange(o, "d h t b -> (d h) t b"))
 end
@@ -250,14 +240,13 @@ end
 # The layers: the residual stream after the last of them, (D, T, B), each
 # column what the model holds of its sequence after that token.
 function trunk!(w, cfg::Config, states, tokens, positions)
-    layers, pg = layer_states(states), paging(states)
     x = w.embed_tokens.weight[:, tokens]
     for (i, layer) in enumerate(w.layers)
         xn = rmsnorm(x, layer.input_layernorm.weight, cfg.eps)
         if cfg.layer_types[i] == "full_attention"
-            h = attention!(layers[i], layer.self_attn, cfg, xn, positions, pg)
+            h = attention!(states[i], layer.self_attn, cfg, xn, positions)
         else
-            h = deltanet!(layers[i], layer.linear_attn, cfg, xn, positions)
+            h = deltanet!(states[i], layer.linear_attn, cfg, xn, positions)
         end
         x = residual(x, h)
         x = residual(x, mlp(layer.mlp, rmsnorm(x, layer.post_attention_layernorm.weight, cfg.eps)))

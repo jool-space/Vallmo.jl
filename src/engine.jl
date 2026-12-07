@@ -107,17 +107,19 @@ The model's weights, the checkpoint's tree as `forward!` reads it, placed as
 at `config.Ctx`), and the programs: what `backend` makes of `forward!` for each
 shape of call, (T, B), the first time a call of that shape is made.
 """
+const ProgramKey = Tuple{Tuple{Int, Int}, Vector{Tuple{Vararg{Int}}}, Int}
+
 struct Model{W, C, B <: Backend}
     weights::W
     config::C
     backend::B
     chunks::Tuple{Vararg{Int}}
     pad_cutoff::Base.RefValue{Int}
-    programs::Dict{Any, Any}
+    programs::Dict{ProgramKey, Any}
 end
 
 Model(weights, config; backend = Eager(), chunks = default_chunks(backend, config), pad_cutoff::Int = 7) =
-    Model(weights, config, backend, cap_chunks(chunks, config.Ctx), Ref(max(pad_cutoff, 1)), Dict{Any, Any}())
+    Model(weights, config, backend, cap_chunks(chunks, config.Ctx), Ref(max(pad_cutoff, 1)), Dict{ProgramKey, Any}())
 
 """
     load(path; Ctx, backend = Eager(), chunks = default_chunks(backend, config))
@@ -218,8 +220,12 @@ function states(m::Model, B)
     end)
 end
 
-arrays(states) = Iterators.flatten(states)
-arrays(s::PagedStates) = Iterators.flatten((Iterators.flatten(s.layers), (s.block_table, s.slots)))
+collect_arrays!(out, x::AbstractArray) = (push!(out, x); out)
+collect_arrays!(out, kv::DenseKV) = (push!(out, kv.K, kv.V); out)
+collect_arrays!(out, kv::PagedKV) = (push!(out, kv.K, kv.V, kv.block_table, kv.slots); out)
+collect_arrays!(out, ::Nothing) = out
+collect_arrays!(out, s::Union{Tuple, NamedTuple}) = (foreach(x -> collect_arrays!(out, x), values(s)); out)
+arrays(s) = collect_arrays!(AbstractArray[], s)
 
 function zero_states!(m::Model, s)
     for x in arrays(s)
@@ -249,17 +255,12 @@ function set!(m::Model, batch, b, one)
     batch
 end
 
-program_key(::Any, tokens) = size(tokens)
-function program_key(states::PagedStates, tokens)
-    total = 0
-    for l in states.layers
-        if hasproperty(l, :K) && ndims(l.K) == 3
-            total = size(l.K, 2)
-            break
-        end
-    end
-    (:paged, size(tokens, 1), size(tokens, 2), size(states.block_table, 1), total, states.page_size)
-end
+page_size_of(::Any) = 0
+page_size_of(kv::PagedKV) = kv.page_size
+page_size_of(s::Union{Tuple, NamedTuple}) = foldl((a, x) -> a == 0 ? page_size_of(x) : a, values(s); init = 0)
+
+program_key(states, tokens) =
+    (size(tokens), Tuple{Vararg{Int}}[size(x) for x in arrays(states)], page_size_of(states))
 
 """
     forward!(model, states, tokens, positions)
@@ -301,8 +302,34 @@ end
 # 367 = 5·64 + 2·16 + 15·1.
 chunked(n, sizes) = first.(prefill_steps(n, sizes; pad = false))
 
+# Hooks specialized by `PagedBatch` in paging.jl; no-ops for dense states.
+prepare_prefill!(::Model, states, prompt, from; prefix_cache::Bool = true) = (from, prompt)
+finish_prefill!(::Model, states) = nothing
+check_batch(::Any, B::Int) = nothing
+finish_decode!(::Model, states) = nothing
+prepare_step!(::Model, states, ::AbstractMatrix{Int32}) = states
+commit_step!(::Model, states, ::AbstractMatrix{Int32}, ::AbstractMatrix{Int32}) = nothing
+
+function step!(m::Model, states, tok_host::AbstractMatrix{Int32}, pos_host::AbstractMatrix{Int32})
+    s = prepare_step!(m, states, pos_host)
+    out = forward!(m, s, on_device(m, tok_host), on_device(m, pos_host))
+    commit_step!(m, states, tok_host, pos_host)
+    out
+end
+
+function step!(m::Model, states, tokens, positions, tok_host::AbstractMatrix{Int32}, pos_host::AbstractMatrix{Int32})
+    s = prepare_step!(m, states, pos_host)
+    with_device_of(m.backend, tokens) do
+        copyto!(tokens, tok_host)
+        copyto!(positions, pos_host)
+    end
+    out = forward!(m, s, tokens, positions)
+    commit_step!(m, states, tok_host, pos_host)
+    out
+end
+
 """
-    prefill!(model, states, prompt; from = 0, chunks = model.chunks) -> token
+    prefill!(model, states, prompt; from = 0, chunks = model.chunks, prefix_cache = true) -> token
 
 A prompt of one sequence into its `states` (of one sequence), at positions
 `from + 1` on, in chunks of the sizes given, each a program; returns the
@@ -310,8 +337,9 @@ token after it. On compiled backends (`pads_prefill`), a final remainder larger
 than `model.pad_cutoff[]` runs as one right-padded call of the smallest
 multi-token chunk in `chunks` (`positions == 0` for padded entries).
 """
-function prefill!(m::Model, states, prompt; from = 0, chunks = m.chunks)
+function prefill!(m::Model, states, prompt; from = 0, chunks = m.chunks, prefix_cache::Bool = true)
     from + length(prompt) <= m.config.Ctx || throw(ArgumentError("$from + $(length(prompt)) tokens do not fit Ctx = $(m.config.Ctx)"))
+    from, prompt = prepare_prefill!(m, states, prompt, from; prefix_cache)
     at, next = 0, nothing
     for (T, valid) in prefill_steps(length(prompt), chunks; pad = pads_prefill(m.backend), pad_cutoff = m.pad_cutoff[])
         if valid == T
@@ -323,11 +351,10 @@ function prefill!(m::Model, states, prompt; from = 0, chunks = m.chunks)
             pos_host = zeros(Int32, T, 1)
             pos_host[1:valid, 1] .= Int32.(from+at+1:from+at+valid)
         end
-        tokens = on_device(m, tok_host)
-        positions = on_device(m, pos_host)
-        next = forward!(m, states, tokens, positions)
+        next = step!(m, states, tok_host, pos_host)
         at += valid
     end
+    finish_prefill!(m, states)
     with_device_of(m.backend, next) do
         Int32(only(Array(next)))
     end
@@ -374,6 +401,7 @@ called for it, until every sequence has stopped.
 """
 function decode!(f, m::Model, states, next, fed; max_new, eos = m.config.eos)
     B, Ctx = length(next), m.config.Ctx
+    check_batch(states, B)
     last, new = collect(Int32, next), ones(Int, B)
     foreach(b -> f(b, last[b]), 1:B)
     # A sequence's last token is its token number `at(b)`, at that position.
@@ -381,12 +409,8 @@ function decode!(f, m::Model, states, next, fed; max_new, eos = m.config.eos)
     stopped(b) = last[b] == eos || new[b] >= max_new || at(b) > Ctx
     tokens, positions = on_device(m, zeros(Int32, 1, B)), on_device(m, zeros(Int32, 1, B))
     while !all(stopped, 1:B)
-        pos = Int32[stopped(b) ? 0 : min(at(b), Ctx) for b in 1:B]
-        with_device_of(m.backend, tokens) do
-            copyto!(tokens, reshape(last, 1, B))
-            copyto!(positions, reshape(pos, 1, B))
-        end
-        raw = forward!(m, states, tokens, positions)
+        pos = Int32[stopped(b) ? 0 : at(b) for b in 1:B]
+        raw = step!(m, states, tokens, positions, reshape(last, 1, B), reshape(pos, 1, B))
         out = with_device_of(m.backend, raw) do
             Array(raw)
         end
@@ -396,6 +420,7 @@ function decode!(f, m::Model, states, next, fed; max_new, eos = m.config.eos)
             f(b, last[b])
         end
     end
+    finish_decode!(m, states)
     states
 end
 

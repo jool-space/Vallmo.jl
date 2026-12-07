@@ -45,24 +45,25 @@ function seq_states end
 function model_weights end
 function embedding end
 
-# Paged KV inference states over a shared physical page pool. `layers` mirrors
-# `states(cfg, B, like)`, except each full-attention layer holds shared 3D pools
-# `K, V :: (Dh, P * Np, Hkv)` (hybrid states such as DeltaNet's `(S, conv)` and
-# Inkling-2's sliding-window rings and short convs stay per-sequence).
-# `block_table` is `(Mp, B) Int32` (1-based physical page indices; unused slots
-# point at the reserved scratch page `Np`), `slots` is `(T, B) Int32` (1-based
-# flat slots in `1:(P * Np)`; padded/idle tokens point at the scratch page).
-struct PagedStates{L, BT, SL}
-    layers::L
+# Full-attention KV cache: two operations (`kv_write!` and `kv_read`) with
+# dense (`DenseKV`) and paged (`PagedKV`) implementations, so each model family
+# writes its attention once.
+#
+#   DenseKV   per-sequence 4D caches `K, V :: (Dh, Hkv, Ctx, B)`
+#   PagedKV   shared 3D physical pools `K, V :: (Dh, P * Np, Hkv)` read through
+#             `block_table :: (Mp, B)` and written at 1D `slots :: (T * B,)`
+struct DenseKV{A}
+    K::A
+    V::A
+end
+
+struct PagedKV{A, BT, SL}
+    K::A
+    V::A
     block_table::BT
     slots::SL
     page_size::Int
 end
-
-layer_states(s) = s
-layer_states(s::PagedStates) = s.layers
-paging(::Any) = nothing
-paging(s::PagedStates) = (block_table = s.block_table, slots = s.slots, page_size = s.page_size)
 
 zeroed(like::AbstractArray, T, dims...) = fill!(similar(like, T, dims), zero(T))
 
@@ -130,8 +131,8 @@ function write_kv!(cache, x, positions; ring::Bool = false)
     keep = ring ? ((positions .> 0) .& (positions .> reshape(p_last .- P(L), 1, B))) : (positions .> 0)
     slots = ifelse.(keep, slot_of(positions), reshape(slot_last, 1, B))
     x_new = ifelse.(reshape(keep, 1, 1, T, B), xc, x_last)
-    lin = flatten_idx(slots .+ reshape(offset, 1, B))
-    fb = reshape(reshape(cache, Dh, Hkv, L * B)[:, :, lin], Dh, Hkv, T, B)
+    lin = slots .+ reshape(offset, 1, B)
+    fb = reshape(cache, Dh, Hkv, L * B)[:, :, lin]
     vals = ifelse.(reshape(has_valid, 1, 1, 1, B), x_new, fb)
 
     for b in axes(positions, 2)
@@ -140,64 +141,48 @@ function write_kv!(cache, x, positions; ring::Bool = false)
     cache
 end
 
-flatten_idx(x) = vec(x)
-
 # Write x (Dh, Hkv, T, B) into a 3D paged physical pool (Dh, P * Np, Hkv) at
-# 1-based flat `slots` (length T * B, or (T, B)). Storing the pool directly as
-# 3D (rather than reshaping a 4D pool on write) mutates `pool` in place across
-# Eager, Tempest (donated, zero staged copies), and Reactant (`reshape` on
-# `TracedRArray` does not alias). Passing 1D `slots` avoids `ReshapedArray`
-# index wrappers on Reactant. Padded/idle tokens (`positions == 0`) route
-# `slots` to the pool's reserved scratch page so real pages stay untouched.
+# 1-based flat 1D `slots` (length T * B). Storing the pool directly as 3D
+# mutates `pool` in place across Eager, Tempest (donated, zero staged copies),
+# and Reactant. Padded/idle tokens (`positions == 0`) route `slots` to the
+# pool's reserved scratch page so real pages stay untouched.
 function write_paged_kv!(pool, x, slots)
     xc = eltype(pool) === eltype(x) ? x : eltype(pool).(x)
-    idx = slots isa AbstractVector ? slots : flatten_idx(slots)
-    pool[:, idx, :] = @rearrange(xc, "d h t b -> d (t b) h")
+    pool[:, slots, :] = @rearrange(xc, "d h t b -> d (t b) h")
     pool
 end
 
-# Causal GQA/MHA attention over 3D paged pools K_pool, V_pool (Dh, P * Np, Hkv),
-# reshaped to (Dh, P, Np, Hkv) and gathered via `block_table` (Mp, B).
-# Padded queries (`positions == 0`) are zeroed after `V * p`.
-# Kept as one primitive so backends (e.g. Reactant) can specialize it to a
-# custom kernel or cuDNN paged SDPA without modifying any model file.
-function paged_attention(K_pool, V_pool, q, positions, block_table, page_size::Int)
-    Dh, total, Hkv = size(K_pool)
-    Np = total ÷ page_size
-    Mp = size(block_table, 1)
-    K = reshape(K_pool, Dh, page_size, Np, Hkv)[:, :, block_table, :]
-    V = reshape(V_pool, Dh, page_size, Np, Hkv)[:, :, block_table, :]
-    scores = @einsum(K, eltype(K).(q), "d s p b h, d (g h) t b -> s p g h t b") ./ sqrt(Float32(Dh))
-    seen = reshape(1:(page_size * Mp), page_size, Mp) .<= @rearrange(positions, "t b -> 1 1 1 1 t b")
-    scores = ifelse.(seen, scores, typemin(eltype(scores)))
-    p = exp.(scores .- @reduce(maximum, scores, "s p g h t b -> 1 1 g h t b"))
-    p = p ./ @reduce(sum, p, "s p g h t b -> 1 1 g h t b")
-    o = @einsum(V, p, "d s p b h, s p g h t b -> d (g h) t b")
-    ifelse.(@rearrange(positions .> 0, "t b -> 1 1 t b"), o, zero(eltype(o)))
+# Full-attention cache operations: write keys/values at `positions`, and read
+# `(K, V, key_pos)` with K, V shaped `(Dh, S, P, B, Hkv)` and 1-based
+# `key_pos :: (S, P)`. For `DenseKV`, `S = Ctx` and `P = 1` (no gather; Tempest
+# collapses `P = 1` into the dense 4D kernel with zero overhead). For `PagedKV`,
+# `S = page_size` and `P = Mp` gathered through `block_table`.
+function kv_write!(kv::DenseKV, k, v, positions)
+    write_kv!(kv.K, k, positions)
+    write_kv!(kv.V, v, positions)
+    kv
 end
 
-# Paged full attention with Inkling-2's relative-position bias and sinks.
-function paged_attention_rel(K_pool, V_pool, q, r, proj, sink, positions, block_table, page_size::Int)
-    Dh, total, Hkv = size(K_pool)
-    Np = total ÷ page_size
-    Mp = size(block_table, 1)
-    K = reshape(K_pool, Dh, page_size, Np, Hkv)[:, :, block_table, :]
-    V = reshape(V_pool, Dh, page_size, Np, Hkv)[:, :, block_table, :]
-    key_pos = reshape(1:(page_size * Mp), page_size, Mp)
-    distance = @rearrange(positions, "t b -> 1 1 t b") .- key_pos
-    extent = size(proj, 1)
-    profiles = proj[clamp.(distance, 0, extent - 1) .+ 1, :]
-    bias = @einsum(profiles, @rearrange(r, "e (g h) t b -> e g h t b"; h = Hkv), "s p t b e, e g h t b -> s p g h t b")
-    bias = ifelse.(@rearrange(distance .< extent, "s p t b -> s p 1 1 t b"), wide(bias), 0.0f0)
-    scores = @einsum(K, eltype(K).(q), "d s p b h, d (g h) t b -> s p g h t b") ./ sqrt(Float32(Dh)) .+ bias
-    seen = key_pos .<= @rearrange(positions, "t b -> 1 1 1 1 t b")
-    scores = ifelse.(seen, scores, typemin(eltype(scores)))
-    lse = logsumexp(scores; dims = (1, 2))
-    o = @einsum(V, exp.(scores .- lse), "d s p b h, s p g h t b -> d (g h) t b")
-    x = @rearrange(lse, "1 1 g h t b -> 1 (g h) t b") .- sink
-    ex = exp.(.-abs.(x))
-    scale = ifelse.(x .>= zero(eltype(x)), one(eltype(x)), ex) ./ (one(eltype(x)) .+ ex)
-    ifelse.(@rearrange(positions .> 0, "t b -> 1 1 t b"), o .* scale, zero(eltype(o)))
+function kv_read(kv::DenseKV)
+    (@rearrange(kv.K, "d h c b -> d c 1 b h"),
+     @rearrange(kv.V, "d h c b -> d c 1 b h"),
+     reshape(1:size(kv.K, 3), :, 1))
+end
+
+function kv_write!(kv::PagedKV, k, v, positions)
+    write_paged_kv!(kv.K, k, kv.slots)
+    write_paged_kv!(kv.V, v, kv.slots)
+    kv
+end
+
+function kv_read(kv::PagedKV)
+    Dh, total, Hkv = size(kv.K)
+    P = kv.page_size
+    Np = total ÷ P
+    Mp = size(kv.block_table, 1)
+    (reshape(kv.K, Dh, P, Np, Hkv)[:, :, kv.block_table, :],
+     reshape(kv.V, Dh, P, Np, Hkv)[:, :, kv.block_table, :],
+     reshape(1:(P * Mp), P, Mp))
 end
 
 # Greedy next token of each sequence after its last valid token, leaving

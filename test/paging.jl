@@ -302,3 +302,95 @@ end
         @test Vallmo.peek_prefix_length(pool0, c.prompts[1]) == 0
     end
 end
+
+@testset "rewind truncation, reset!, sparse jumps, and validation" begin
+    # 1. Pure-attention Llama: mid-page rewind truncates pages past `from`,
+    # preserves COW safety for the old cached prefix, and never poisons `prefix_index`.
+    ml = corpus_model(CORPUS[1], Float64)
+    P = 4
+    pool = Vallmo.KVPool(ml; page_size = P, num_pages = 16)
+    b = Vallmo.PagedBatch(ml, pool, 1)
+    p_old = Int32[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]   # 3 full pages
+    Vallmo.prefill!(ml, b, p_old; chunks = (4, 1), prefix_cache = false)
+    @test b.seqs[1].len == 12 && length(b.seqs[1].pages) == 3
+    old_p1, old_p2, old_p3 = copy(b.seqs[1].pages)
+
+    # Rewind mid-page to from = 6 (inside page 2) and write a shorter new suffix [13, 14] (len = 8)
+    new_suffix = Int32[13, 14]
+    p_new = vcat(p_old[1:6], new_suffix)
+    next_rew = Vallmo.prefill!(ml, b, new_suffix; from = 6, chunks = (4, 1), prefix_cache = false)
+    @test b.seqs[1].len == 8 && length(b.seqs[1].pages) == 2
+    @test b.seqs[1].tokens == p_new
+    @test b.seqs[1].pages[1] == old_p1                 # page 1 still shared
+    @test b.seqs[1].pages[2] != old_p2                 # page 2 COW-copied privately
+    @test pool.refcount[old_p2] == 0 && pool.refcount[old_p3] == 0   # old tail pages released!
+    @test next_rew == Vallmo.prefill!(ml, Vallmo.states(ml, 1), p_new; chunks = (1,))
+
+    # Both the old prefix AND the new rewound prefix remain intact and uncorrupted in `prefix_index`!
+    b_old_check = Vallmo.PagedBatch(ml, pool, 1)
+    @test Vallmo.peek_prefix_length(pool, vcat(p_old, Int32[1])) == 12
+    t_old = Vallmo.prefill!(ml, b_old_check, vcat(p_old, Int32[1]); chunks = (1,))
+    @test t_old == Vallmo.prefill!(ml, Vallmo.states(ml, 1), vcat(p_old, Int32[1]); chunks = (1,))
+    b_new_check = Vallmo.PagedBatch(ml, pool, 1)
+    @test Vallmo.peek_prefix_length(pool, vcat(p_new, Int32[1])) == 8
+    t_new = Vallmo.prefill!(ml, b_new_check, vcat(p_new, Int32[1]); chunks = (1,))
+    @test t_new == Vallmo.prefill!(ml, Vallmo.states(ml, 1), vcat(p_new, Int32[1]); chunks = (1,))
+
+    # Rewind to from = 0 releases everything cleanly
+    next_zero = Vallmo.prefill!(ml, b, p_new[1:3]; from = 0, chunks = (1,), prefix_cache = false)
+    @test b.seqs[1].len == 3 && length(b.seqs[1].pages) == 1
+    @test next_zero == Vallmo.prefill!(ml, Vallmo.states(ml, 1), p_new[1:3]; chunks = (1,))
+
+    # reset! clears sequences cleanly; sparse from > len marks non-contiguous
+    Vallmo.reset!(ml, b)
+    @test b.seqs[1].len == 0 && isempty(b.seqs[1].pages)
+    Vallmo.prefill!(ml, b, Int32[1, 2]; from = 3, chunks = (1,), prefix_cache = false)
+    @test !b.seqs[1].contiguous && b.seqs[1].len == 5
+
+    Vallmo.release!(b); Vallmo.release!(b_old_check); Vallmo.release!(b_new_check)
+    @test all(==(0), pool.refcount)
+
+    # 2. Hybrid models (Qwen3.5 & Inkling-2): rewind to from = 0 resets hybrid state;
+    # rewind to a snapshotted page boundary restores the snapshot; unsnapshotted rewind errors.
+    for c in CORPUS[2:3]
+        mh = corpus_model(c, Float64)
+        ph = Vallmo.KVPool(mh; page_size = 4, num_pages = 16, max_snapshots = 4, snapshot_stride = 1)
+        bh = Vallmo.PagedBatch(mh, ph, 1)
+        p8 = Int32[1, 2, 3, 4, 5, 6, 7, 8]
+        Vallmo.prefill!(mh, bh, p8; chunks = (4, 1), prefix_cache = false)
+        @test bh.seqs[1].len == 8
+        # Mid-page (unsnapshotted) rewind refuses cleanly
+        @test_throws ArgumentError Vallmo.prefill!(mh, bh, Int32[9, 10]; from = 6, chunks = (1,), prefix_cache = false)
+        # Rewind to snapshotted page 1 boundary (from = 4) restores exact state and matches dense!
+        alt_suffix = Int32[2, 3, 4]
+        t_snap = Vallmo.prefill!(mh, bh, alt_suffix; from = 4, chunks = (1,), prefix_cache = false)
+        @test bh.seqs[1].len == 7 && bh.seqs[1].tokens == vcat(p8[1:4], alt_suffix)
+        @test t_snap == Vallmo.prefill!(mh, Vallmo.states(mh, 1), vcat(p8[1:4], alt_suffix); chunks = (1,))
+        # Rewind to from = 0 resets hybrid state cleanly and matches fresh dense prefill
+        t_rst = Vallmo.prefill!(mh, bh, Int32[3, 4, 5]; from = 0, chunks = (1,), prefix_cache = false)
+        @test t_rst == Vallmo.prefill!(mh, Vallmo.states(mh, 1), Int32[3, 4, 5]; chunks = (1,))
+        Vallmo.reset!(mh, bh)
+        @test bh.seqs[1].len == 0 && all(==(0), ph.refcount)
+    end
+
+    # 3. Validation errors & distinct ProgramKey across pool shapes
+    @test_throws ArgumentError Vallmo.KVPool(ml; page_size = 0, num_pages = 4)
+    @test_throws ArgumentError Vallmo.KVPool(ml; page_size = 4, num_pages = 0)
+    mq = corpus_model(CORPUS[2], Float64)
+    @test_throws ArgumentError Vallmo.KVPool(mq; page_size = 4, num_pages = 4, max_snapshots = -1)
+    @test_throws ArgumentError Vallmo.KVPool(mq; page_size = 4, num_pages = 4, snapshot_stride = 0)
+    @test_throws ArgumentError Vallmo.PagedBatch(ml, Vallmo.PagedSequence[])
+    p1 = Vallmo.KVPool(ml; page_size = 4, num_pages = 8)
+    p2 = Vallmo.KVPool(ml; page_size = 4, num_pages = 12)
+    @test_throws ArgumentError Vallmo.PagedBatch(ml, [Vallmo.PagedSequence(ml, p1), Vallmo.PagedSequence(ml, p2)])
+    b2 = Vallmo.PagedBatch(ml, p1, 2)
+    @test_throws ArgumentError Vallmo.prefill!(ml, b2, Int32[1, 2]; chunks = (1,))
+    @test_throws ArgumentError Vallmo.decode!((b, t) -> nothing, ml, b2, Int32[1], [1]; max_new = 2)
+    @test_throws ErrorException Vallmo.release_page!(p1, Int32(1))
+    # Distinct pool capacities produce distinct program keys on the same model
+    b_a = Vallmo.PagedBatch(ml, p1, 1); b_b = Vallmo.PagedBatch(ml, p2, 1)
+    tok = Int32[1;;]; pos = Int32[1;;]
+    @test Vallmo.program_key(Vallmo.prepare_step!(ml, b_a, pos), tok) !=
+          Vallmo.program_key(Vallmo.prepare_step!(ml, b_b, pos), tok)
+    Vallmo.release!(b_a); Vallmo.release!(b_b); Vallmo.release!(b2)
+end
