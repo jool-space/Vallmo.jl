@@ -14,3 +14,4 @@ Tempest = {url = "https://github.com/jool-space/Tempest.jl", rev = "main"}
 [compat]
 Microfloats = "0.2.9"
 Statistics = "1.11"
+Test = "1.11"
